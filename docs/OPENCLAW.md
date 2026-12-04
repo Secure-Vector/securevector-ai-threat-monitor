@@ -48,11 +48,11 @@ The tool audit and output scan run on `after_tool_call`, which needs no setting.
 
 ## Block Mode (optional)
 
-Enable block mode to actively stop threats and unauthorized tool calls before they reach the LLM. This starts a proxy that intercepts LLM traffic. The plugin continues monitoring; the proxy adds blocking.
+Block Mode blocks threats and denied tool calls in proxy traffic. It does not start the proxy: you start it yourself. The plugin keeps monitoring; the proxy adds blocking.
 
 ```bash
-# 1. Enable block mode from the dashboard toggle (or svconfig.yml: block_mode: true)
-# 2. The proxy starts automatically on port 8742
+# 1. Turn on Block Mode from the dashboard (or svconfig.yml: block_mode: true)
+# 2. Click Start on the OpenClaw page under Connect Agents (port 8742)
 # 3. Restart OpenClaw with proxy env vars:
 
 # Linux / macOS
@@ -67,7 +67,7 @@ openclaw gateway
 
 ### Disabling Block Mode
 
-When you disable block mode, unset the env vars and restart OpenClaw to connect directly to the LLM provider. The plugin keeps monitoring without the proxy.
+Turning Block Mode off does not stop the proxy. To stop using it, stop the proxy on the OpenClaw page, unset the env vars and restart OpenClaw to connect directly to the LLM provider. The plugin keeps monitoring without the proxy.
 
 ```bash
 # Linux / macOS
@@ -81,7 +81,7 @@ Remove-Item Env:\OPENAI_BASE_URL -ErrorAction SilentlyContinue
 
 Every tool call your agent invokes (`read`, `write`, `exec`, `web_search`, etc.) is recorded on the **Tool Activity** page as `allow`, `block`, or `log_only`.
 
-OpenClaw gets the richest audit because the plugin captures both MCP tools and LLM function calls. See [Tool Permissions & Tool Activity](./TOOL_PERMISSIONS.md) for how decisions are made, how block mode changes behavior, and the integration-by-integration logging matrix.
+OpenClaw gets the richest audit because the plugin captures both MCP tools and LLM function calls. See [Tool Permissions & Tool Activity](./TOOL_PERMISSIONS.md) for how decisions are made, how Block Mode changes behavior, and the integration-by-integration logging matrix.
 
 ## Plugin API
 

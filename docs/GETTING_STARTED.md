@@ -26,25 +26,25 @@ Binary installers: [Windows](https://github.com/Secure-Vector/securevector-ai-th
 
 ## Getting Started
 
-No code changes required. Start the proxy, set an environment variable, done.
-
-### Step 1: Go to Integrations
-
-Open the dashboard and click **Integrations** in the sidebar.
+Start the app, then connect your agent. Pick the first option that fits.
 
 ```bash
 securevector-app --web
 ```
 
-### Step 2: Select Your Integration
+Open **Connect Agents** in the sidebar.
 
-Choose your AI agent framework (LangChain, CrewAI, Ollama, OpenClaw) and select your LLM provider.
+### 1. Plugin (coding agents)
 
-### Step 3: Start Proxy & Configure Your App
+Claude Code, Codex, GitHub Copilot CLI, Cursor, OpenCode, Antigravity and OpenClaw: install the SecureVector Guard plugin from the agent's page. Every tool call gets a verdict and an audit row. No proxy needed.
 
-Click **Start Proxy** on the integration page. The proxy launches on port `8742`. Then follow the on-screen instructions to configure your client app.
+### 2. SDK (frameworks and your own code)
 
-Each integration page shows the environment variable to set. For example:
+Python `@guard`, Node and TypeScript, LangChain, LangGraph, CrewAI and Hermes: install the SDK shown on the framework's page. It covers tool calls and model calls.
+
+### 3. LLM proxy (fallback for tools with no plugin or SDK)
+
+Open **LLM proxy** under Connect Agents and click **Start proxy**. The proxy runs on port `8742` and covers model traffic only, for 13 providers. The page shows one snippet per provider, for example:
 
 ```bash
 # OpenAI
@@ -57,7 +57,7 @@ export ANTHROPIC_BASE_URL=http://localhost:8742/anthropic
 export OPENAI_BASE_URL=http://localhost:8742/ollama/v1
 ```
 
-Your API key passes through — SecureVector never stores it. All LLM traffic is now scanned.
+Your API key passes through; SecureVector never stores it. The same page shows requests, the last request time and errors.
 
 ### Examples
 
@@ -80,10 +80,10 @@ Flow: `Telegram → OpenClaw (SecureVector plugin scans inline) → LLM Provider
 
 **OpenClaw (Block Mode — proxy intercepts threats)**
 
-Enable block mode from the dashboard to actively block threats before they reach the LLM. The proxy starts automatically.
+Turn on **Block Mode** to block threats in proxy traffic. Block Mode does not start the proxy; start it from the OpenClaw page.
 
 ```bash
-# 1. Enable block mode from the dashboard toggle
+# 1. Turn on Block Mode from the dashboard, then click Start on the OpenClaw page
 # 2. Restart OpenClaw with proxy env vars:
 
 # Linux / macOS
@@ -95,7 +95,7 @@ $env:OPENAI_BASE_URL="http://localhost:8742/openai/v1"; openclaw gateway
 
 Flow: `Telegram → OpenClaw (plugin monitors) → SecureVector proxy (blocks threats) → LLM Provider`
 
-> When you disable block mode, unset the env vars and restart OpenClaw. The plugin continues monitoring without the proxy.
+> To stop using the proxy, stop it on the OpenClaw page, unset the env vars and restart OpenClaw. The plugin keeps monitoring without the proxy.
 
 **Ollama + Open WebUI**
 
@@ -153,18 +153,18 @@ Detects:
 
 ## Threat Modes
 
-Control what happens when a threat is detected. Toggle **Block Mode** from the header bar.
+**Block Mode** decides what happens to a threat in proxy traffic. Turn it on from the dashboard. It is `block_mode` in `svconfig.yml` and `block_threats` in the settings API. Plugins and SDKs block tool calls on their own, whatever this setting says.
 
-### Block Mode (Default)
+### Log Mode (default)
 
-Threats are actively **blocked**:
-- **Input threats**: Stopped before reaching the LLM
-- **Output threats**: Stopped before reaching the client
+Threats are detected and recorded in the dashboard. Traffic is **not** interrupted.
+
+### Block Mode
+
+Threats in proxy traffic are **blocked**:
+- **Input threats**: stopped before reaching the LLM
+- **Output threats**: stopped before reaching the client
 - All threats are still logged to the dashboard
-
-### Log Mode
-
-Threats are detected and recorded in the dashboard. Traffic is **not** interrupted. Use this to monitor your AI agent's traffic and understand threat patterns.
 
 ---
 
@@ -231,18 +231,15 @@ When connected, scans are routed to `scan.securevector.io` and results appear in
 
 ## Agent Framework Integrations
 
-SecureVector has dedicated integration pages for popular AI agent frameworks. Go to **Integrations** in the sidebar:
+Every integration has a page under **Connect Agents** in the sidebar:
 
-| Framework | Description |
-|-----------|-------------|
-| **LangChain** | Python LLM framework — proxy integration |
-| **LangGraph** | Stateful multi-agent workflows — proxy integration |
-| **CrewAI** | Agent orchestration — proxy integration |
-| **n8n** | Workflow automation — published [n8n community node](https://www.npmjs.com/package/n8n-nodes-securevector) |
-| **Ollama** | Local LLMs — proxy with OpenAI-compatible API |
-| **OpenClaw** | AI gateway agent — native plugin (monitor mode) + optional proxy (block mode) |
-
-Each integration page shows how to set up the proxy and configure your app.
+| Integration | How it connects |
+|-------------|-----------------|
+| **Claude Code, Codex, Copilot CLI, Cursor, OpenCode, Antigravity** | Guard plugin |
+| **OpenClaw** | Guard plugin, plus the proxy when you want Block Mode |
+| **Python, Node, LangChain, LangGraph, CrewAI, Hermes** | SDK |
+| **n8n** | [n8n community node](https://www.npmjs.com/package/n8n-nodes-securevector) |
+| **Anything else (Ollama, Open WebUI, raw HTTP clients)** | LLM proxy |
 
 ---
 
@@ -260,7 +257,7 @@ SecureVector exposes a full REST API with interactive documentation:
 
 ## Further Reading
 
-- [OpenClaw Setup](OPENCLAW.md) — Plugin install, monitor mode, block mode
+- [OpenClaw Setup](OPENCLAW.md) — Plugin install, monitor mode, Block Mode
 - [API Specification](API_SPECIFICATION.md) — Full REST API reference with schemas
 - [Use Cases & Examples](USECASES.md) — Real-world integration examples
 - [MCP Server Guide](MCP_GUIDE.md) — Claude Desktop and Cursor setup
