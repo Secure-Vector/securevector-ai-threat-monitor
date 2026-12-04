@@ -51,7 +51,8 @@ async function main() {
       // denied for its destination, so the egress gate runs on allow.
       if (decision.decision === 'allow') {
         decision = await decideEgress(
-          baseUrl, TOOL_NAME, { command: (event && event.command) || '' }, sessionId,
+          baseUrl, TOOL_NAME, { command: (event && event.command) || '' }, sessionId, null,
+          { cwd: (event && typeof event.cwd === 'string' && event.cwd) || null },
         );
       }
     } catch {

@@ -13,8 +13,11 @@ const ROOT = path.resolve(__dirname, '../../../../src/securevector/plugins/claud
 const hook = require(path.join(ROOT, 'hooks/pre-tool-use.js'));
 const client = require(path.join(ROOT, 'lib/client.js'));
 
-test('reported: file tools, name-based denies and asks', () => {
-  assert.equal(hook.shouldReportAttempt('Read', { decision: 'allow' }), true);
+test('reported: tools the evaluate check does not see, name-based denies and asks', () => {
+  // Read and the other file tools now go to the evaluate check (action rules),
+  // which matches pre-flight checks itself.
+  assert.equal(hook.shouldReportAttempt('Read', { decision: 'allow' }), false);
+  assert.equal(hook.shouldReportAttempt('Glob', { decision: 'allow' }), true);
   assert.equal(hook.shouldReportAttempt('Write', { decision: 'deny' }), true);
   assert.equal(hook.shouldReportAttempt('Bash', { decision: 'deny' }), true);
   assert.equal(hook.shouldReportAttempt('WebFetch', { decision: 'ask' }), true);

@@ -194,3 +194,14 @@ test('the lockout message is shown when too many wrong codes were entered', asyn
   assert.strictEqual(panel.find('sv-confirm-msg').textContent, text);
   assert.strictEqual(panel.find('sv-confirm-title').textContent, 'Not confirmed');
 });
+
+test('the prompt says where the code is', () => {
+  const { A } = load({});
+  assert.strictEqual(A.confirmPrompt({ method: 'code', code_where: 'window' }), 'Enter the code shown in the app window');
+  assert.strictEqual(A.confirmPrompt({ method: 'code', code_where: 'notification' }), 'Enter the code shown in the notification');
+  assert.strictEqual(A.confirmPrompt({ method: 'code', code_where: 'terminal' }), 'Enter the code shown on your computer');
+});
+
+test('there is no reference method on the page', () => {
+  assert.ok(!read('js/api.js').includes("'reference'"));
+});

@@ -166,3 +166,11 @@ test('category tabs carry an accessible name separating label from count', () =>
     'expected mkTab to set an aria-label of "<label>, <n> tools"',
   );
 });
+
+
+test('the OpenCode guide states no fixed hook timeout of its own', () => {
+  const guide = fs.readFileSync(path.resolve(
+    __dirname, '../../../../src/securevector/app/assets/web/js/pages/guide-opencode.js'), 'utf8');
+  assert.doesNotMatch(guide, /100&nbsp;ms fail-open/);
+  assert.match(guide, /fails open after a short timeout/);
+});

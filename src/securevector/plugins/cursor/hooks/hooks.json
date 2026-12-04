@@ -7,6 +7,13 @@
         "timeout": 10
       }
     ],
+    "preToolUse": [
+      {
+        "command": "node \"__SV_PLUGIN_ROOT__/hooks/before-tool.js\"",
+        "matcher": "^(Read|Write|Delete)$",
+        "timeout": 10
+      }
+    ],
     "beforeShellExecution": [
       {
         "command": "node \"__SV_PLUGIN_ROOT__/hooks/before-shell.js\"",

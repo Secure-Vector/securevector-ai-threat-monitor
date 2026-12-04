@@ -20,6 +20,47 @@
 const DEFAULT_TIMEOUT_MS = 100;
 
 /**
+ * Whether this process's decision requests reached the app: 'ok' once any
+ * request got an HTTP answer, 'unreachable' when one was refused or timed
+ * out, null when none was made. Saved by `saveGuardReach` for the status
+ * line, which then says "Guard not reachable" until a request gets through.
+ */
+let reach = null;
+function noteReach(ok) {
+  if (ok) reach = 'ok';
+  else if (reach !== 'ok') reach = 'unreachable';
+}
+
+function guardReachFile() {
+  return require('path').join(require('os').homedir(), '.securevector', 'guard-reach.json');
+}
+
+/** Write the reach state when it changed. Never throws. */
+function saveGuardReach(file = guardReachFile()) {
+  if (reach === null) return;
+  try {
+    const fs = require('fs');
+    const reachable = reach === 'ok';
+    try {
+      if (JSON.parse(fs.readFileSync(file, 'utf8')).reachable === reachable) return;
+    } catch { /* missing or unreadable: write it */ }
+    fs.mkdirSync(require('path').dirname(file), { recursive: true });
+    const tmp = `${file}.${process.pid}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify({ reachable, ts: Date.now() }), { mode: 0o600 });
+    fs.renameSync(tmp, file);
+  } catch { /* the status line is a convenience: ignore */ }
+}
+
+/** True only when the last saved decision request did not reach the app. */
+function readGuardUnreachable(file = guardReachFile()) {
+  try {
+    return JSON.parse(require('fs').readFileSync(file, 'utf8')).reachable === false;
+  } catch {
+    return false;
+  }
+}
+
+/**
  * Auth header for a token-gated remote engine. When SECUREVECTOR_API_KEY is set
  * — e.g. pointing this plugin at a Terraform self-host endpoint gated by
  * `ingress_token` (enforced by engine v4.9.0+) — forward it as
@@ -48,6 +89,7 @@ async function getJson(url, opts = {}) {
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
     const resp = await fetch(url, { signal: controller.signal, headers: { ...authHeaders(), ...(opts.headers || {}) } });
+    noteReach(true);
     if (!resp || !resp.ok) return {};
     try {
       const data = await resp.json();
@@ -56,6 +98,7 @@ async function getJson(url, opts = {}) {
       return {};
     }
   } catch {
+    noteReach(false);
     return {};
   } finally {
     clearTimeout(timer);
@@ -88,7 +131,7 @@ function postJsonAndForget(url, body, extraHeaders = {}) {
     const timer = setTimeout(() => controller.abort(), POST_TIMEOUT_MS);
     const p = fetch(url, {
       method: 'POST',
-      headers: { 'content-type': 'application/json', ...authHeaders(), ...(extraHeaders || {}) },
+      headers: { 'content-type': 'application/json', ...authHeaders(), ...terminalHeaderFields(), ...(extraHeaders || {}) },
       body: JSON.stringify(body),
       signal: controller.signal,
     });
@@ -183,10 +226,13 @@ async function evaluateEgress(baseUrl, body, opts = {}) {
       body: JSON.stringify(body),
       signal: controller.signal,
     });
+    noteReach(true);
     if (!resp || !resp.ok) return {};
     const data = await resp.json();
     return data && typeof data === 'object' ? data : {};
-  } catch {
+  } catch (e) {
+    // A body that is not JSON still came from the app.
+    if (!(e instanceof SyntaxError)) noteReach(false);
     return {};
   } finally {
     clearTimeout(timer);
@@ -278,5 +324,5 @@ function resolveBaseUrl() {
 module.exports = {
   resolveBaseUrl,
   getJson, postJsonAndForget, fetchSyncedOverrides, evaluateEgress, reportAttempt,
-  authHeaders, terminalHeaderFields, DEFAULT_TIMEOUT_MS, EGRESS_TIMEOUT_MS, ATTEMPT_TIMEOUT_MS,
+  authHeaders, terminalHeaderFields, saveGuardReach, readGuardUnreachable, guardReachFile, DEFAULT_TIMEOUT_MS, EGRESS_TIMEOUT_MS, ATTEMPT_TIMEOUT_MS,
 };

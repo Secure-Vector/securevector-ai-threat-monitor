@@ -139,9 +139,9 @@ test('the pane and rail styles are defined and survive the collapsed rail', () =
 
 test('index.html pins the versions this change ships', () => {
   const html = read('index.html');
-  assert.match(html, /styles\.css\?v=503/);
-  assert.match(html, /sidebar\.js\?v=215/);
-  assert.match(html, /terminals\.js\?v=137/);
+  assert.match(html, /styles\.css\?v=504/);
+  assert.match(html, /sidebar\.js\?v=216/);
+  assert.match(html, /terminals\.js\?v=138/);
 });
 
 // --- DOM stub for the behavioural pane tests ---------------------------

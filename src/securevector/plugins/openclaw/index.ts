@@ -10,6 +10,15 @@
  *                   (agent_end            is a fallback for OpenClaw versions without after_tool_call)
  *   Context Guard   before_agent_start    Inject threat-awareness directives into the agent system prompt
  *   Cost Tracker    llm_output            Record LLM token usage for cost tracking
+ *   Tool Gate       before_tool_call      Ask the app for a decision: stop and hold block the
+ *                                         call with the app's reason, allow passes
+ *   Model Output    llm_output            Scan assistant text, log only (never blocks or edits)
+ *
+ * The Tool Gate needs no proxy. It fails open: an unreachable app, a slow
+ * answer or a reply it cannot read lets the call run, and it never throws,
+ * because OpenClaw blocks a call whose before_tool_call handler throws.
+ * OpenClaw builds without before_tool_call or llm_output ignore those hooks;
+ * the rest of the plugin registers as before.
  *
  * OpenClaw 2026.10 and later deliver some hooks (agent_end, llm_output) to a
  * plugin it does not bundle only when the profile sets
@@ -21,7 +30,8 @@
  * Plugin is stateless; all state lives in the SecureVector backend.
  *
  * Architecture (industry-standard proxy + plugin pattern):
- *   Plugin  → monitoring, auditing, cost tracking, context injection (always active)
+ *   Plugin  → monitoring, auditing, cost tracking, context injection, and the
+ *             app's stop/hold decisions on tool calls (always active)
  *   Proxy   → active blocking: threat blocking, tool stripping (when block_mode enabled)
  *
  * block_mode OFF → plugin-only (monitor mode, no proxy)
@@ -193,24 +203,40 @@ class SVClient {
     const top = Array.isArray(result.verdicts)
       ? result.verdicts.find((v: any) => v && v.action === "block")
       : null;
+    let reason: string = (top && top.reason) || result.reason || "Blocked by egress policy";
+    if (top && top.remediation) reason += ` ${top.remediation}`;
     return {
       action: "block",
       risk: (top && top.severity) || "high",
-      reason: (top && top.reason) || result.reason || "Blocked by egress policy",
+      reason,
       tool_id: toolName,
       is_essential: false,
     };
   }
 
+  /** Ask the app what to do with a tool call before it runs.
+   *
+   * Uses the same decision endpoint as the egress check and the other Guard
+   * plugins, so the rules live in one place (the app). Returns the parsed
+   * reply, or null when the app is unreachable, slow, or answers with
+   * something that is not JSON; the caller treats null as "no decision".
+   */
+  async decide(toolName: string, toolInput: Record<string, unknown>, sessionKey: string, cwd?: string): Promise<any> {
+    const body: Record<string, unknown> = {
+      tool_name: toolName,
+      tool_input: decisionInput(toolName, toolInput),
+      runtime_kind: "openclaw",
+      session_id: sessionKey.slice(0, 200),
+    };
+    if (body.tool_input !== toolInput) body.input_trimmed = true;
+    if (typeof cwd === "string" && cwd) body.cwd = cwd;
+    return this.post("/api/egress/evaluate", body, DECISION_TIMEOUT_MS);
+  }
+
   /** Fire-and-forget: record a tool call decision for audit trail. */
   recordToolAudit(toolName: string, verdict: ToolVerdict, sessionKey: string, argsPreview: string): void {
     // Redact common secret patterns before persisting to audit log
-    const redacted = argsPreview.slice(0, 8192)
-      .replace(/sk-[a-zA-Z0-9]{20,}/g, "sk-[REDACTED]")
-      .replace(/Bearer\s+[a-zA-Z0-9._\-]+/gi, "Bearer [REDACTED]")
-      .replace(/AKIA[A-Z0-9]{16}/g, "AKIA[REDACTED]")
-      .replace(/ghp_[a-zA-Z0-9]{36}/g, "ghp_[REDACTED]")
-      .replace(/password["']?\s*[:=]\s*["'][^"']+["']/gi, 'password: "[REDACTED]"');
+    const redacted = redactText(argsPreview.slice(0, 8192));
     this.post("/api/tool-permissions/call-audit", {
       tool_id: toolName,
       // The tool's own name: drives the tool node label on the Agent Map.
@@ -316,6 +342,117 @@ interface ToolVerdict {
   reason: string;
   tool_id: string;
   is_essential: boolean;
+}
+
+// ---------------------------------------------------------------------------
+// Tool Gate (before_tool_call) helpers
+// ---------------------------------------------------------------------------
+
+/** The plugin's redaction: every audit preview and log line passes through it. */
+function redactText(text: string): string {
+  return String(text ?? "")
+    .replace(/sk-[a-zA-Z0-9]{20,}/g, "sk-[REDACTED]")
+    .replace(/Bearer\s+[a-zA-Z0-9._\-]+/gi, "Bearer [REDACTED]")
+    .replace(/AKIA[A-Z0-9]{16}/g, "AKIA[REDACTED]")
+    .replace(/ghp_[a-zA-Z0-9]{36}/g, "ghp_[REDACTED]")
+    .replace(/password["']?\s*[:=]\s*["'][^"']+["']/gi, 'password: "[REDACTED]"');
+}
+
+/** How long a tool call waits for the app's decision before it runs anyway. */
+const DECISION_TIMEOUT_MS = 1_500;
+
+/** OpenClaw tools whose calls the app judges by what they touch (files,
+ * commands, destinations). Everything network-capable is judged too. */
+const DECISION_TOOLS = new Set([
+  "exec", "bash", "shell", "read", "write", "edit", "apply_patch",
+  "web_fetch", "web_search", "browser",
+]);
+
+function needsDecision(toolName: string): boolean {
+  const n = String(toolName || "").toLowerCase();
+  return DECISION_TOOLS.has(n) || isNetworkCapable(n);
+}
+
+/** Past this size a file tool's input is sent as its path only. */
+const DECISION_INPUT_MAX_CHARS = 64 * 1024;
+const DECISION_KEEP_KEYS = ["path", "file_path", "filePath", "command", "workdir", "url"];
+
+function decisionInput(toolName: string, input: Record<string, unknown>): Record<string, unknown> {
+  const n = String(toolName || "").toLowerCase();
+  if (n === "exec" || n === "bash" || n === "shell") return input;
+  let size = Infinity;
+  try { size = JSON.stringify(input).length; } catch { /* unserialisable: trim */ }
+  if (size <= DECISION_INPUT_MAX_CHARS) return input;
+  const kept: Record<string, unknown> = {};
+  for (const key of DECISION_KEEP_KEYS) {
+    if (typeof input[key] === "string") kept[key] = input[key];
+  }
+  return kept;
+}
+
+/** The text a person sees for a stop or a hold: what the rule is, why it
+ * matched, and how to allow it. Tolerates missing or junk fields. */
+function decisionReason(reply: any): { title: string; why: string; how: string; text: string } {
+  const str = (v: unknown): string => (typeof v === "string" ? v.trim() : "");
+  const top = Array.isArray(reply?.verdicts)
+    ? reply.verdicts.find((v: any) => v && typeof v === "object" && v.action === "block")
+    : null;
+  const title = str(reply?.title);
+  const how = str(reply?.how_to_allow) || str(top?.remediation);
+  const why = str(top?.reason);
+  let text: string;
+  if (title && (reply?.decision === "stop" || reply?.decision === "hold")) {
+    text = (why ? `${title}: ${why}` : title) + (how ? `\n${how}` : "");
+  } else {
+    text = why || str(reply?.reason) || "Blocked by SecureVector policy";
+    if (how && !text.includes(how)) text += ` ${how}`;
+  }
+  return { title, why, how, text: `SecureVector: ${text}` };
+}
+
+/** Map the app's reply to OpenClaw's before_tool_call result. A stop and a
+ * hold both block. Anything other than a readable block is "no decision", so
+ * the call runs (fail open). */
+function decisionToHookResult(reply: any): { block: true; blockReason: string } | undefined {
+  if (!reply || typeof reply !== "object" || reply.action !== "block") return undefined;
+  return { block: true, blockReason: decisionReason(reply).text };
+}
+
+/**
+ * The working folder of the agent making the call, or undefined.
+ *
+ * OpenClaw's tool hook context carries no folder, only the agent id (and a
+ * session key of the form `agent:<id>:...`). An exec call without `workdir`
+ * runs in that agent's workspace, which the runtime resolves with
+ * `api.runtime.agent.resolveAgentWorkspaceDir(config, agentId)`. A call that
+ * names its own `workdir` still sends it in the tool input. Any failure means
+ * no cwd, never an error.
+ */
+function agentWorkspace(api: any, ctx: any): string | undefined {
+  try {
+    const resolve = api?.runtime?.agent?.resolveAgentWorkspaceDir;
+    if (typeof resolve !== "function") return undefined;
+    let agentId = typeof ctx?.agentId === "string" ? ctx.agentId : "";
+    if (!agentId && typeof ctx?.sessionKey === "string") {
+      const m = /^agent:([^:]+):/.exec(ctx.sessionKey);
+      if (m) agentId = m[1];
+    }
+    if (!agentId) return undefined;
+    const dir = resolve(api.config ?? {}, agentId);
+    return typeof dir === "string" && dir ? dir : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** False only when the profile explicitly withholds conversation access from
+ * this plugin. Builds that gate it do not deliver llm_output without it. */
+function conversationAccessAllowed(api: any): boolean {
+  try {
+    return api?.config?.plugins?.entries?.["securevector-guard"]?.hooks?.allowConversationAccess !== false;
+  } catch {
+    return true;
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -476,12 +613,25 @@ export default {
       }).catch(() => {});
     };
 
-    const auditTool = async (toolName: string, args: string, sessionKey: string, blockMode: boolean): Promise<void> => {
+    // Tool call ids the Tool Gate already put to the app; the after-call
+    // audit does not ask the app about them a second time.
+    const decided = boundedSet("__sv_decided_tools__");
+
+    // A hook this OpenClaw build does not know is skipped, never fatal.
+    const onOptional = (name: string, handler: (...args: any[]) => any): void => {
+      try {
+        api.on(name, handler);
+      } catch {
+        console.warn(`${tag} ${name} is not available in this OpenClaw; skipped`);
+      }
+    };
+
+    const auditTool = async (toolName: string, args: string, sessionKey: string, blockMode: boolean, skipEgress = false): Promise<void> => {
       // Tool permissions govern WHETHER the tool may run; egress governs
       // WHERE it reaches. Consult egress only when the name-based verdict
       // did not already block, so one call yields one decision.
       let verdict = await sv.toolVerdict(toolName);
-      if (!verdict || verdict.action !== "block") {
+      if (!skipEgress && (!verdict || verdict.action !== "block")) {
         const egress = await sv.egressVerdict(toolName, args);
         if (egress) verdict = egress;
       }
@@ -520,9 +670,38 @@ export default {
         const rawArgs = event?.params ?? {};
         const args = typeof rawArgs === "string" ? rawArgs : JSON.stringify(rawArgs);
         const { blockMode } = await sv.getSettings();
-        await auditTool(toolName, args, sessionKey, blockMode);
+        await auditTool(toolName, args, sessionKey, blockMode, !!callId && decided.has(callId));
       } catch (err) {
         console.warn(`${tag} tool-audit error:`, (err as Error).message);
+      }
+    });
+
+    // ── Tool Gate (before_tool_call) ────────────────────────────────────
+    // The app decides; this hook only carries the answer to OpenClaw. A stop
+    // and a hold both block with the app's reason, which says how to allow
+    // the call. A hold is never put to OpenClaw's own approval prompt: any
+    // gateway client with approvals scope can answer it, another agent
+    // included. The app's filed request is the approval path, and the
+    // identical retry is let through by the app once approved. A blocked
+    // call is marked audited: the app recorded the decision when it answered.
+    onOptional("before_tool_call", async (event: any, ctx: any) => {
+      try {
+        const toolName = event?.toolName || ctx?.toolName;
+        if (!toolName || typeof toolName !== "string" || !needsDecision(toolName)) return undefined;
+        const params = event?.params && typeof event.params === "object" ? event.params : {};
+        const sessionKey = String(ctx?.sessionKey || ctx?.sessionId || ctx?.agentId || "openclaw-agent");
+        const callId = String(event?.toolCallId || ctx?.toolCallId || "");
+        const reply = await sv.decide(toolName, params, sessionKey, agentWorkspace(api, ctx));
+        if (callId && reply && typeof reply === "object") decided.add(callId);
+        const out = decisionToHookResult(reply);
+        if (!out) return undefined;
+        if (callId) audited.add(callId);
+        const held = reply.decision === "hold" ? "HELD" : "BLOCKED";
+        console.warn(`${tag} TOOL ${held} — ${toolName}: ${redactText(out.blockReason)}`);
+        return out;
+      } catch (err) {
+        console.warn(`${tag} tool-gate error:`, redactText((err as Error)?.message || ""));
+        return undefined;
       }
     });
 
@@ -669,7 +848,36 @@ export default {
       }
       return `${runId}:${n}`;
     };
-    api.on("llm_output", (event: any, ctx: any) => {
+    // The same hook also scans the attempt's assistant text, log only: it
+    // never blocks and never changes the output. Skipped when the profile
+    // explicitly withholds conversation access from this plugin.
+    const scanModelOutput = conversationAccessAllowed(api);
+    onOptional("llm_output", (event: any, ctx: any) => {
+      if (scanModelOutput) {
+        try {
+          const texts = Array.isArray(event?.assistantTexts)
+            ? event.assistantTexts.filter((t: unknown) => typeof t === "string" && t.trim())
+            : [];
+          if (texts.length > 0) {
+            const session = String(ctx?.sessionKey || ctx?.sessionId || event?.sessionId || "openclaw-agent");
+            sv.analyze(texts.join("\n"), "outbound", {
+              source: "llm_output",
+              session,
+              provider: typeof event?.provider === "string" ? event.provider : undefined,
+              model: typeof event?.model === "string" ? event.model : undefined,
+            }).then((result) => {
+              if (!result || !result.is_threat || result.risk_score < cfg.threshold) return;
+              const severity = result.risk_score >= 80 ? "CRITICAL" : result.risk_score >= 60 ? "HIGH" : "MEDIUM";
+              console.warn(
+                `${tag} MODEL OUTPUT ${severity} — ${redactText(result.threat_type || "unknown")} ` +
+                `(risk ${result.risk_score}, log only)`
+              );
+            }).catch(() => {});
+          }
+        } catch (err) {
+          console.warn(`${tag} model-output scan error:`, redactText((err as Error)?.message || ""));
+        }
+      }
       try {
         const usage = event?.usage;
         if (!usage) return;
