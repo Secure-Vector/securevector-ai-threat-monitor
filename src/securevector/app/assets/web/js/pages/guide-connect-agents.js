@@ -1008,11 +1008,12 @@ const GuideConnectAgentsPage = {
         agentWrap.style.cssText = 'margin: 0;';
         agentWrap.appendChild(agentGroup('route-frameworks', 'Frameworks · SDK', 'A'));
         agentWrap.appendChild(agentGroup('route-plugins', 'Harnesses · plugin', 'B'));
-        // Proxy-only integrations have no SDK or plugin step; link their pages.
+        // Tools with no SDK or plugin: n8n has its own node; everything else
+        // goes through the one LLM proxy entry.
         const more = document.createElement('div');
         more.style.cssText = 'font-size: 12px; color: var(--text-secondary); padding: 10px 0 0;';
-        more.textContent = 'Proxy-only integrations:';
-        [['n8n', 'proxy-n8n'], ['Ollama', 'proxy-ollama']].forEach(([label, page]) => {
+        more.textContent = 'No plugin or SDK?';
+        [['n8n', 'proxy-n8n'], ['LLM proxy', 'proxy-ollama']].forEach(([label, page]) => {
             const a = document.createElement('a');
             a.href = '#'; a.textContent = label;
             a.style.cssText = 'color: var(--accent-primary); margin-left: 8px; font-weight: 600;';
@@ -1070,7 +1071,7 @@ const GuideConnectAgentsPage = {
         notes.style.cssText = 'margin-top: 22px; font-size: 12px; color: var(--text-secondary); line-height: 1.75; display: flex; flex-direction: column; gap: 1px;';
         ['Adding more agents? Pick another above and copy its commands (a new framework needs its own SDK install).',
          'Team or fleet rollout: Cloud & Forwarders in the sidebar.',
-         'Other tools: n8n and Ollama, linked above under proxy-only integrations.'].forEach(t => {
+         'Other tools: n8n or the LLM proxy, linked above.'].forEach(t => {
             const d = document.createElement('div'); d.textContent = t; notes.appendChild(d);
         });
         leftCol.appendChild(notes);

@@ -80,6 +80,7 @@ PLUGIN_FILES = [
     "hooks/after-file-edit.js",
     "hooks/before-submit-prompt.js",
     "hooks/before-read-file.js",
+    "hooks/before-tool.js",
     "hooks/stop.js",
     "lib/normalize.js",
     "lib/client.js",

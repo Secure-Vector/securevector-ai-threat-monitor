@@ -256,104 +256,6 @@ const Header = {
         return btn;
     },
 
-    createBlockModeToggle() {
-        const wrapper = document.createElement('div');
-        wrapper.className = 'block-mode-toggle-wrapper';
-        wrapper.id = 'block-mode-toggle-wrapper';
-
-        const btn = document.createElement('button');
-        btn.className = 'block-mode-toggle-btn';
-        btn.id = 'block-mode-toggle-btn';
-        btn.title = 'Block Mode - Block threats on both input (before LLM) and output (before client).';
-
-        // Block/Stop icon
-        const icon = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
-        icon.setAttribute('viewBox', '0 0 24 24');
-        icon.setAttribute('fill', 'none');
-        icon.setAttribute('stroke', 'currentColor');
-        icon.setAttribute('stroke-width', '2');
-        const circle = document.createElementNS('http://www.w3.org/2000/svg', 'circle');
-        circle.setAttribute('cx', '12');
-        circle.setAttribute('cy', '12');
-        circle.setAttribute('r', '10');
-        icon.appendChild(circle);
-        const line = document.createElementNS('http://www.w3.org/2000/svg', 'line');
-        line.setAttribute('x1', '4.93');
-        line.setAttribute('y1', '4.93');
-        line.setAttribute('x2', '19.07');
-        line.setAttribute('y2', '19.07');
-        icon.appendChild(line);
-        btn.appendChild(icon);
-
-        const text = document.createElement('span');
-        text.textContent = 'Block';
-        text.id = 'block-mode-toggle-text';
-        btn.appendChild(text);
-
-        // Toggle switch
-        const toggle = document.createElement('span');
-        toggle.className = 'mini-toggle';
-        toggle.id = 'block-mode-mini-toggle';
-        const toggleKnob = document.createElement('span');
-        toggleKnob.className = 'mini-toggle-knob';
-        toggle.appendChild(toggleKnob);
-        btn.appendChild(toggle);
-
-        btn.addEventListener('click', () => this.toggleBlockMode());
-
-        wrapper.appendChild(btn);
-        return wrapper;
-    },
-
-    async checkBlockMode() {
-        try {
-            const settings = await API.getSettings();
-            this.updateBlockModeToggle(settings.block_threats);
-        } catch (e) {
-            this.updateBlockModeToggle(false); // Default to disabled
-        }
-    },
-
-    updateBlockModeToggle(enabled) {
-        const btn = document.getElementById('block-mode-toggle-btn');
-        const toggle = document.getElementById('block-mode-mini-toggle');
-        if (!btn) return;
-
-        if (enabled) {
-            btn.className = 'block-mode-toggle-btn active';
-            if (toggle) toggle.className = 'mini-toggle on';
-        } else {
-            btn.className = 'block-mode-toggle-btn';
-            if (toggle) toggle.className = 'mini-toggle';
-        }
-    },
-
-    async toggleBlockMode() {
-        try {
-            const settings = await API.getSettings();
-            const newState = !settings.block_threats;
-
-            // Show confirmation
-            const message = newState
-                ? 'Enable Block Mode?\n\nINPUT: Threats will be BLOCKED before reaching the LLM.\nOUTPUT: Threats will be BLOCKED before reaching the client.\n\nAll threats are logged.'
-                : 'Disable Block Mode?\n\nAll threats will be logged only.\nNo blocking will occur.';
-
-            if (!confirm(message)) {
-                return;
-            }
-
-            await API.updateSettings({ block_threats: newState });
-            this.updateBlockModeToggle(newState);
-            if (newState) {
-                Toast.success('Block mode enabled - threats will be blocked');
-            } else {
-                Toast.info('Block mode disabled - threats will be logged only');
-            }
-        } catch (error) {
-            Toast.error('Failed to toggle block mode');
-        }
-    },
-
     createOutputScanToggle() {
         const wrapper = document.createElement('div');
         wrapper.className = 'output-scan-toggle-wrapper';
@@ -1876,10 +1778,10 @@ const Header = {
                 },
                 steps: [
                     { num: '1', title: 'Start OpenClaw', desc: 'Run OpenClaw gateway on alternate port', code: 'openclaw gateway --port 18790' },
-                    { num: '2', title: 'Start Proxy', desc: 'Go to OpenClaw Proxy page in sidebar and click Start Proxy, or run from terminal:', code: '# Option 1: Use the Proxy page in sidebar\n# Option 2: Run from terminal:\npython -m securevector.integrations.openclaw_proxy' },
+                    { num: '2', title: 'Start Proxy', desc: 'Open OpenClaw under Connect Agents and click Start, or run:', code: 'securevector-app --proxy --openclaw --multi' },
                     { num: '3', title: 'Connect Client', desc: 'Use OpenClaw TUI normally - it connects through proxy automatically', code: 'openclaw tui' },
                 ],
-                note: 'Manage proxy from the OpenClaw Proxy page in sidebar. Configure Block Mode and Output Scanning for threat detection.',
+                note: 'Block Mode applies to proxy traffic only.',
             },
             'langchain': {
                 name: 'LangChain',
@@ -2066,7 +1968,7 @@ graph.add_edge("output_security", END)`,
         'proxy-crewai':    { title: 'CrewAI',              subtitle: 'SecureVector SDK for CrewAI tool calls: optional legacy proxy' },
         'proxy-python':    { title: 'Python @guard',       subtitle: 'One decorator for tool calls, one call for model calls: tokens, cost and verdicts per run' },
         'proxy-hermes':    { title: 'Hermes',              subtitle: 'SecureVector SDK for Hermes (hermes-agent) tool calls: optional legacy proxy' },
-        'proxy-ollama':    { title: 'Ollama Proxy',        subtitle: 'Proxy setup for Ollama agents' },
+        'proxy-ollama':    { title: 'LLM Proxy',           subtitle: 'For tools with no plugin or SDK' },
         'proxy-openclaw':  { title: 'OpenClaw Proxy',      subtitle: 'Proxy setup for OpenClaw agents' },
         'proxy-n8n':       { title: 'n8n Proxy',           subtitle: 'Proxy setup for n8n workflows' },
         'proxy-claude-code': { title: 'Claude Code',       subtitle: 'Claude Code plugin: real-time policy enforcement and tamper-evident audit for MCP tool calls' },

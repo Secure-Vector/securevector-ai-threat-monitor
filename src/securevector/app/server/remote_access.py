@@ -584,6 +584,11 @@ async def remote_approve(request: Request, sess: dict, request_id: str, duration
     if not req or req.get("status") != "pending":
         await refuse(404, "No such pending request", "not_found")
     req = dict(req)
+    # A terminal session request is decided only in the app on this machine.
+    if req.get("origin") == "terminal":
+        from securevector.app.services.terminal_holds import LOCAL_ONLY
+
+        await refuse(403, LOCAL_ONLY, "terminal_session")
     # A delegation approval launches a task: that stays on this machine.
     if req.get("rule_source") == "delegate":
         await refuse(403, DEVICE_ONLY_DETAIL, "device_only")
@@ -639,6 +644,12 @@ async def remote_deny(request: Request, sess: dict, request_id: str, reason: Opt
                     reason="Deny from another machine: no such pending request")
         raise HTTPException(status_code=404, detail="No such pending request")
     req = dict(req)
+    if req.get("origin") == "terminal":
+        from securevector.app.services.terminal_holds import LOCAL_ONLY
+
+        await audit("remote.deny", "terminal_session", address=address, path=path,
+                    reason=f"Deny from another machine refused: {LOCAL_ONLY}")
+        raise HTTPException(status_code=403, detail=LOCAL_ONLY)
     by = decided_by(sess)
     if req.get("rule_source") == "delegate":
         from securevector.app.services import delegation

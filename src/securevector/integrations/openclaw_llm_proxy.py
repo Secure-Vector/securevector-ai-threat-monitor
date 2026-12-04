@@ -21,6 +21,8 @@ import logging
 import os
 import re
 import sys
+import time
+from logging.handlers import RotatingFileHandler
 from typing import Optional
 from urllib.parse import urlparse
 
@@ -41,12 +43,144 @@ except ImportError as _e:
             "Install with: pip install httpx fastapi uvicorn"
         ) from _e
 
-logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
 # Completely disable httpx logging to prevent API keys from appearing in logs
 logging.getLogger("httpx").setLevel(logging.CRITICAL)
 logging.getLogger("httpx").propagate = False
+
+# Health path answered by every proxy app, with a fixed marker, so the app
+# can tell a live SecureVector proxy from another program on the port.
+PROXY_HEALTH_PATH = "/__securevector/health"
+PROXY_HEALTH_MARKER = "securevector-llm-proxy"
+
+class ProxyTraffic:
+    """Process-wide request counter for the proxy: requests, errors (a
+    status of 400 or above, or an exception) and the last request time.
+    Reported on the health path; the app reads it for the traffic card."""
+
+    def __init__(self):
+        self.reset()
+
+    def reset(self) -> None:
+        self.requests = 0
+        self.errors = 0
+        self.last_request_at: Optional[float] = None
+
+    def record(self, error: bool) -> None:
+        self.requests += 1
+        if error:
+            self.errors += 1
+        self.last_request_at = time.time()
+
+    def snapshot(self) -> dict:
+        return {
+            "requests": self.requests,
+            "errors": self.errors,
+            "last_request_at": self.last_request_at,
+        }
+
+
+TRAFFIC = ProxyTraffic()
+
+
+async def _counted(handler, request):
+    """Run one proxied request and count it."""
+    try:
+        response = await handler(request)
+    except Exception:
+        TRAFFIC.record(error=True)
+        raise
+    TRAFFIC.record(error=getattr(response, "status_code", 200) >= 400)
+    return response
+
+
+# How a client points at each provider through the proxy: the base URL
+# variable and the path after the provider name. Default: OpenAI-compatible.
+_SETUP_ENV = {
+    "anthropic": ("ANTHROPIC_BASE_URL", ""),
+    "gemini": ("GOOGLE_GEMINI_BASE_URL", ""),
+}
+_SETUP_LABELS = {
+    "openai": "OpenAI", "anthropic": "Anthropic", "groq": "Groq",
+    "cerebras": "Cerebras", "mistral": "Mistral", "xai": "xAI",
+    "gemini": "Google Gemini", "moonshot": "Moonshot", "minimax": "MiniMax",
+    "deepseek": "DeepSeek", "together": "Together AI", "cohere": "Cohere",
+    "ollama": "Ollama",
+}
+
+
+def provider_setup(base: str) -> list:
+    """One setup snippet per provider in LLMProxy.PROVIDERS, for a proxy
+    reachable at ``base`` (multi-provider routing, ``/<provider>/...``)."""
+    base = base.rstrip("/")
+    out = []
+    for name in LLMProxy.PROVIDERS:
+        env, suffix = _SETUP_ENV.get(name, ("OPENAI_BASE_URL", "/v1"))
+        url = f"{base}/{name}{suffix}"
+        out.append({
+            "provider": name,
+            "label": _SETUP_LABELS.get(name, name),
+            "env": env,
+            "base_url": url,
+            "snippet": f"export {env}={url}",
+        })
+    return out
+
+
+# Set by the app when it starts the proxy: the log file the proxy writes.
+PROXY_LOG_ENV = "SV_PROXY_LOG_FILE"
+PROXY_LOG_MAX_BYTES = 5 * 1024 * 1024
+
+
+class _OwnerOnlyRotatingFileHandler(RotatingFileHandler):
+    """Rotating log (5 MB, one backup) whose files are created readable by
+    the owner only. A failure to write is dropped: logging must never fail
+    a request."""
+
+    _sv_proxy_log = True
+
+    def _open(self):
+        fd = os.open(self.baseFilename, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        try:
+            os.chmod(self.baseFilename, 0o600)
+        except OSError:
+            pass
+        return os.fdopen(fd, "a", encoding=self.encoding)
+
+    def handle(self, record):
+        try:
+            return super().handle(record)
+        except Exception:
+            return False
+
+    def handleError(self, record):
+        pass
+
+
+def configure_child_logging(path: str) -> logging.Handler:
+    """In the proxy process: write logs to ``path`` (created by this process,
+    owner-only, 5 MB with one backup). Idempotent per path."""
+    root = logging.getLogger()
+    target = os.path.abspath(path)
+    for h in root.handlers:
+        if getattr(h, "_sv_proxy_log", False) and getattr(h, "baseFilename", None) == target:
+            return h
+    handler = _OwnerOnlyRotatingFileHandler(
+        target, maxBytes=PROXY_LOG_MAX_BYTES, backupCount=1, encoding="utf-8")
+    handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s %(message)s"))
+    root.addHandler(handler)
+    if root.level == logging.NOTSET or root.level > logging.INFO:
+        root.setLevel(logging.INFO)
+    logging.raiseExceptions = False
+    return handler
+
+
+if os.environ.get(PROXY_LOG_ENV):
+    try:
+        configure_child_logging(os.environ[PROXY_LOG_ENV])
+    except Exception:
+        pass
 
 
 # Security: Allowed hosts for target URLs (prevents SSRF to internal services)
@@ -130,6 +264,532 @@ def validate_url(url: str, allowed_hosts: set, url_type: str) -> str:
     return url
 
 
+# Cloud metadata endpoints by name; their addresses are refused as link-local.
+_METADATA_HOSTS = {
+    "metadata", "metadata.google.internal", "metadata.goog",
+    "instance-data", "instance-data.ec2.internal", "metadata.azure.com",
+}
+
+
+def validate_cli_target_url(url: str, app_port: int) -> str:
+    """Extra checks for a --target-url given on the command line: never the
+    app's own port on loopback, never link-local or cloud metadata
+    addresses. Other loopback ports and public hosts stay allowed."""
+    import ipaddress
+
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").lower().rstrip(".")
+    if parsed.scheme not in ("http", "https") or not host:
+        raise ValueError("Invalid target URL: use http or https with a host name")
+    if host in _METADATA_HOSTS:
+        raise ValueError(f"Invalid target URL: {host} is a cloud metadata address")
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        ip = None
+    if ip is not None and (ip.is_link_local or ip == ipaddress.ip_address("fd00:ec2::254")):
+        raise ValueError(f"Invalid target URL: {host} is a link-local or metadata address")
+    is_loopback = host == "localhost" or (ip is not None and ip.is_loopback)
+    if is_loopback:
+        try:
+            port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        except ValueError:
+            raise ValueError("Invalid target URL: bad port")
+        if port == app_port:
+            raise ValueError("Invalid target URL: that is the SecureVector app itself")
+    return url
+
+
+# ---------------------------------------------------------------------------
+# Server-sent events
+# ---------------------------------------------------------------------------
+
+# A single event larger than this is no longer parsed: it passes in pieces,
+# scanned in overlapping windows in block mode, counted as unscanned otherwise.
+SSE_MAX_EVENT_BYTES = 1024 * 1024
+# A single event larger than this ends the stream in every mode.
+SSE_HARD_MAX_EVENT_BYTES = 16 * 1024 * 1024
+# Window scanning of text that is too large to parse: 64 KB windows with a
+# 4 KB overlap, so a detection spanning a window edge is still seen.
+SCAN_WINDOW_CHARS = 64 * 1024
+SCAN_WINDOW_OVERLAP = 4 * 1024
+# Gemini's JSON-array stream is buffered up to this size, then parsed.
+GEMINI_ARRAY_MAX_BYTES = 8 * 1024 * 1024
+
+
+def _decodable_encodings() -> str:
+    """Content encodings the installed HTTP library can decode: gzip and
+    deflate always, br and zstd only when their optional packages import."""
+    encodings = ["gzip", "deflate"]
+    try:
+        from httpx._decoders import SUPPORTED_DECODERS
+        supported = set(SUPPORTED_DECODERS)
+    except Exception:
+        supported = set()
+    for optional in ("br", "zstd"):
+        if optional in supported:
+            encodings.append(optional)
+    return ", ".join(encodings)
+
+_EOL_RE = re.compile(rb"[\r\n]")
+
+
+class SSEEvent:
+    """One server-sent event, or a raw piece the parser passed through.
+
+    ``raw`` holds the exact bytes the event was read from, so joining the
+    ``raw`` of every item a parser returns gives back its input unchanged.
+    ``data`` is None for comments, stray blank lines and oversized pieces.
+    """
+
+    __slots__ = ("event", "data", "raw", "oversized")
+
+    def __init__(self, raw: bytes, data: Optional[str] = None,
+                 event: Optional[str] = None, oversized: bool = False):
+        self.raw = raw
+        self.data = data
+        self.event = event
+        self.oversized = oversized
+
+    def json(self) -> Optional[dict]:
+        """The data field parsed as JSON, or None ([DONE], comments, invalid)."""
+        if self.data is None or self.data.strip() == "[DONE]":
+            return None
+        try:
+            value = json.loads(self.data)
+        except (ValueError, TypeError):
+            return None
+        return value if isinstance(value, dict) else None
+
+
+class SSEEventParser:
+    """Incremental text/event-stream parser.
+
+    Feed it network chunks in order; it returns the events completed so far.
+    Handles LF, CRLF and CR line endings, multi-line ``data:`` fields,
+    comments and ``[DONE]``. Holds at most one event in memory: an event
+    larger than ``max_event_bytes`` is passed through in pieces, unparsed,
+    and counted in ``oversized_events``.
+    """
+
+    def __init__(self, max_event_bytes: int = SSE_MAX_EVENT_BYTES,
+                 hard_max_event_bytes: int = SSE_HARD_MAX_EVENT_BYTES):
+        self.max_event_bytes = max_event_bytes
+        self.hard_max_event_bytes = hard_max_event_bytes
+        self.oversized_events = 0
+        # Set once one event passes hard_max_event_bytes; nothing more is
+        # returned after that and the caller ends the stream.
+        self.too_large = False
+        self._skip_total = 0
+        self.max_buffered = 0
+        self._buf = bytearray()          # bytes not yet split into a line
+        self._event_raw = bytearray()    # raw bytes of the event's complete lines
+        self._lines: list[bytes] = []
+        self._skipping = False           # inside an oversized event
+        self._at_line_start = True       # skipping: last byte passed was an EOL
+
+    def feed(self, chunk: bytes) -> list:
+        if self.too_large:
+            return []
+        if chunk:
+            self._buf.extend(chunk)
+        self.max_buffered = max(self.max_buffered, len(self._buf) + len(self._event_raw))
+        return self._drain(final=False)
+
+    def close(self) -> list:
+        """Flush whatever is left at the end of the stream."""
+        if self.too_large:
+            return []
+        items = self._drain(final=True)
+        if self.too_large:
+            return items
+        if self._skipping:
+            if self._buf:
+                self._emit_oversized(items, bytes(self._buf))
+            self._buf.clear()
+            self._skipping = False
+            return items
+        if self._buf:
+            self._event_raw.extend(self._buf)
+            self._lines.append(bytes(self._buf))
+            self._buf.clear()
+        if self._event_raw:
+            items.append(self._dispatch())
+        return items
+
+    def _start_skip(self, items: list, take_partial_line: bool) -> None:
+        self.oversized_events += 1
+        self._skip_total = 0
+        logger.info("[llm-proxy] SSE event over %d bytes is passed on without being parsed",
+                    self.max_event_bytes)
+        piece = bytes(self._event_raw)
+        self._at_line_start = True
+        if take_partial_line and self._buf:
+            piece += bytes(self._buf)
+            self._buf.clear()
+            self._at_line_start = False
+        self._event_raw.clear()
+        self._lines.clear()
+        self._skipping = True
+        if piece:
+            self._emit_oversized(items, piece)
+
+    def _emit_oversized(self, items: list, piece: bytes) -> None:
+        self._skip_total += len(piece)
+        if self._skip_total > self.hard_max_event_bytes:
+            if not self.too_large:
+                logger.warning("[llm-proxy] SSE event over %d bytes: stream ended",
+                               self.hard_max_event_bytes)
+            self.too_large = True
+            self._buf.clear()
+            return
+        items.append(SSEEvent(piece, oversized=True))
+
+    def _drain(self, final: bool) -> list:
+        items: list = []
+        while not self.too_large:
+            m = _EOL_RE.search(self._buf)
+            if m is None or (not final and m.start() == len(self._buf) - 1
+                             and self._buf[-1:] == b"\r"):
+                # No complete line yet (a trailing CR may be half of CRLF).
+                if self._skipping:
+                    keep = 1 if self._buf[-1:] == b"\r" and not final else 0
+                    out = bytes(self._buf[:len(self._buf) - keep])
+                    if out:
+                        del self._buf[:len(out)]
+                        self._emit_oversized(items, out)
+                        self._at_line_start = False
+                elif len(self._event_raw) + len(self._buf) > self.max_event_bytes:
+                    self._start_skip(items, take_partial_line=True)
+                    continue
+                break
+            i = m.start()
+            term = 2 if self._buf[i:i + 2] == b"\r\n" else 1
+            line = bytes(self._buf[:i])
+            raw = bytes(self._buf[:i + term])
+            del self._buf[:i + term]
+            if self._skipping:
+                self._emit_oversized(items, raw)
+                if not line and self._at_line_start:
+                    self._skipping = False
+                self._at_line_start = True
+                continue
+            self._event_raw.extend(raw)
+            if not line:
+                items.append(self._dispatch())
+            else:
+                self._lines.append(line)
+                if len(self._event_raw) > self.max_event_bytes:
+                    self._start_skip(items, take_partial_line=False)
+        return items
+
+    def _dispatch(self) -> SSEEvent:
+        raw = bytes(self._event_raw)
+        data_lines: list[str] = []
+        event_name = None
+        for line in self._lines:
+            text = line.decode("utf-8", errors="replace")
+            if text.startswith(":"):
+                continue
+            field, sep, value = text.partition(":")
+            if sep and value.startswith(" "):
+                value = value[1:]
+            if field == "data":
+                data_lines.append(value)
+            elif field == "event":
+                event_name = value
+        self._event_raw.clear()
+        self._lines.clear()
+        data = "\n".join(data_lines) if data_lines else None
+        return SSEEvent(raw, data=data, event=event_name)
+
+
+# ---------------------------------------------------------------------------
+# Response headers
+# ---------------------------------------------------------------------------
+
+_HOP_BY_HOP_HEADERS = {
+    "connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
+    "te", "trailer", "trailers", "transfer-encoding", "upgrade",
+}
+
+_SAFE_HEADER_NAMES = {
+    "content-type", "retry-after", "retry-after-ms", "x-request-id", "request-id",
+    "openai-processing-ms", "openai-version",
+}
+
+
+def _safe_response_headers(headers) -> dict:
+    """Upstream headers a client may need: content type, retry and rate-limit
+    hints, provider request ids. Never hop-by-hop, encoding or length."""
+    out = {}
+    for name, value in headers.items():
+        lname = name.lower()
+        if (lname in _SAFE_HEADER_NAMES
+                or lname.startswith("x-ratelimit-")
+                or lname.startswith("anthropic-ratelimit-")
+                or lname.endswith("-request-id")):
+            out[lname] = value
+    return out
+
+
+def _stream_headers(headers) -> dict:
+    out = _safe_response_headers(headers)
+    out.setdefault("content-type", "text/event-stream")
+    return out
+
+
+def _rewritten_response(content: bytes, status_code: int, upstream_headers) -> Response:
+    """Every response whose body the proxy re-frames goes through here: the
+    body is already decoded, so content-encoding, content-length and
+    transfer-encoding are dropped and a correct length is set."""
+    headers = {}
+    for name, value in upstream_headers.items():
+        lname = name.lower()
+        if lname in _HOP_BY_HOP_HEADERS or lname in ("content-encoding", "content-length"):
+            continue
+        headers[lname] = value
+    headers["content-length"] = str(len(content))
+    return Response(content=content, status_code=status_code, headers=headers)
+
+
+def _is_usage_only_chunk(data: dict) -> bool:
+    """The final chat-completions chunk sent for stream_options.include_usage."""
+    return data.get("choices") == [] and bool(data.get("usage"))
+
+
+class _StreamUsage:
+    """Collects token usage from parsed stream events.
+
+    Anthropic splits usage across message_start (input, cache read, cache
+    write) and message_delta (output, and sometimes updated counts). Other
+    providers send it in one late event, the last one carrying usage wins.
+    """
+
+    _ANTHROPIC_KEYS = ("input_tokens", "output_tokens",
+                       "cache_read_input_tokens", "cache_creation_input_tokens")
+    _USAGE_MARKERS = ("prompt_tokens", "input_tokens", "output_tokens", "usageMetadata",
+                      "prompt_eval_count", "response.completed")
+
+    def __init__(self, provider: str):
+        self.provider = provider
+        self._model = ""
+        self._anthropic: dict = {}
+        self._last: Optional[str] = None
+
+    def add(self, data: dict, raw_data: Optional[str]) -> None:
+        if self.provider == "anthropic":
+            t = data.get("type", "")
+            usage = None
+            if t == "message_start":
+                msg = data.get("message") or {}
+                self._model = msg.get("model", self._model) or self._model
+                usage = msg.get("usage")
+            elif t == "message_delta":
+                usage = data.get("usage")
+            if isinstance(usage, dict):
+                for key in self._ANTHROPIC_KEYS:
+                    if usage.get(key) is not None:
+                        self._anthropic[key] = usage[key]
+            return
+        if raw_data and any(k in raw_data for k in self._USAGE_MARKERS):
+            self._last = raw_data
+
+    def body(self) -> Optional[bytes]:
+        if self.provider == "anthropic":
+            if not any(self._anthropic.get(k) for k in ("input_tokens", "output_tokens")):
+                return None
+            return json.dumps({
+                "model": self._model,
+                "usage": {k: int(self._anthropic.get(k) or 0) for k in self._ANTHROPIC_KEYS},
+            }).encode()
+        return self._last.encode("utf-8") if self._last else None
+
+
+_DECODABLE_ENCODINGS = {e.strip() for e in _decodable_encodings().split(",")}
+
+
+def _undecodable_encoding(headers) -> bool:
+    """True when the response uses a content encoding this proxy cannot decode."""
+    value = headers.get("content-encoding", "") or ""
+    tokens = [t.strip().lower() for t in value.split(",") if t.strip()]
+    return any(t not in _DECODABLE_ENCODINGS and t != "identity" for t in tokens)
+
+
+def _model_name(body: object) -> str:
+    if isinstance(body, dict):
+        return str(body.get("model") or "")[:80]
+    return ""
+
+
+def _redacted_preview(text: str, limit: int = 200) -> str:
+    """Debug-only preview with secrets removed by the app's redaction."""
+    try:
+        from securevector.app.utils.redaction import redact_secrets
+        redacted, _count = redact_secrets(text)
+    except Exception:
+        return "[preview unavailable]"
+    return redacted[:limit].replace("\n", " ")
+
+
+class _WindowScanner:
+    """Scans text too large to parse in overlapping windows as it passes:
+    SCAN_WINDOW_CHARS windows overlapping by SCAN_WINDOW_OVERLAP, so a match
+    across a window edge is still seen. Records the first threat, or that a
+    scan could not be done."""
+
+    def __init__(self, scan):
+        self._scan_fn = scan
+        self._buf = ""
+        self._pending = False
+        self.threat: Optional[dict] = None
+        self.failed = False
+
+    @property
+    def done(self) -> bool:
+        return bool(self.threat) or self.failed
+
+    async def feed(self, text: str) -> None:
+        if self.done or not text:
+            return
+        self._buf += text
+        self._pending = True
+        while len(self._buf) >= SCAN_WINDOW_CHARS and not self.done:
+            await self._scan(self._buf[:SCAN_WINDOW_CHARS])
+            self._buf = self._buf[SCAN_WINDOW_CHARS - SCAN_WINDOW_OVERLAP:]
+            self._pending = len(self._buf) > SCAN_WINDOW_OVERLAP
+
+    async def flush(self) -> None:
+        if self._pending and self._buf and not self.done:
+            await self._scan(self._buf)
+        self._buf = ""
+        self._pending = False
+
+    async def _scan(self, text: str) -> None:
+        try:
+            result = await self._scan_fn(text, is_llm_response=True, action_taken="blocked")
+        except Exception as e:  # noqa: BLE001 - a scan that cannot run fails closed
+            logger.warning(f"[llm-proxy] Window scan failed ({type(e).__name__})")
+            self.failed = True
+            return
+        if isinstance(result, dict) and result.get("is_threat"):
+            self.threat = result
+
+
+class _StreamReader:
+    """Reads one upstream stream for the proxy: parses SSE events (or
+    Gemini's JSON-array stream), collects text, usage and events, and works
+    out what the client receives when the proxy rewrites the stream."""
+
+    def __init__(self, proxy, stream_format: str, hide_usage_chunk: bool,
+                 window: Optional[_WindowScanner], keep_events: bool):
+        self.proxy = proxy
+        self.format = stream_format
+        self.hide = hide_usage_chunk
+        self.window = window
+        self.keep = keep_events
+        self.parser = SSEEventParser()
+        self.usage = _StreamUsage(proxy.provider)
+        self.events: list = []
+        self._texts: list = []
+        self._array = bytearray()
+        self._array_over = False
+        self._array_total = 0
+        self.too_large = False
+
+    @property
+    def rewrites(self) -> bool:
+        """The client gets the reader's output rather than the raw chunks."""
+        return self.hide and self.format == "sse"
+
+    @property
+    def unscanned(self) -> int:
+        return self.parser.oversized_events + (1 if self._array_over else 0)
+
+    def text(self) -> str:
+        return "".join(self._texts)
+
+    def _take(self, data: dict, raw_data: Optional[str]) -> None:
+        if self.keep:
+            self.events.append(data)
+        self.usage.add(data, raw_data)
+        text = self.proxy.extract_response_text(data)
+        if text:
+            self._texts.append(text)
+
+    async def feed(self, chunk: bytes) -> bytes:
+        if self.format == "json_array":
+            return await self._feed_array(chunk)
+        return await self._sse(self.parser.feed(chunk))
+
+    async def finish(self) -> bytes:
+        if self.format == "json_array":
+            self._finish_array()
+            out = b""
+        else:
+            out = await self._sse(self.parser.close())
+        if self.window is not None and not self.too_large:
+            await self.window.flush()
+        return out
+
+    async def _sse(self, items: list) -> bytes:
+        out = []
+        for ev in items:
+            if ev.oversized:
+                if self.window is not None:
+                    await self.window.feed(ev.raw.decode("utf-8", errors="replace"))
+                out.append(ev.raw)
+                continue
+            data = ev.json()
+            if data is not None:
+                self._take(data, ev.data)
+                if self.hide:
+                    if _is_usage_only_chunk(data):
+                        continue
+                    if "usage" in data and data["usage"] is None:
+                        # Added by the option the client did not ask for.
+                        trimmed = {k: v for k, v in data.items() if k != "usage"}
+                        out.append(b"data: " + json.dumps(trimmed).encode() + b"\n\n")
+                        continue
+            out.append(ev.raw)
+        if self.parser.too_large:
+            self.too_large = True
+        return b"".join(out)
+
+    async def _feed_array(self, chunk: bytes) -> bytes:
+        self._array_total += len(chunk)
+        if self._array_total > SSE_HARD_MAX_EVENT_BYTES:
+            self.too_large = True
+            return b""
+        if not self._array_over:
+            self._array.extend(chunk)
+            if len(self._array) > GEMINI_ARRAY_MAX_BYTES:
+                self._array_over = True
+                pending = bytes(self._array)
+                self._array = bytearray()
+                logger.info("[llm-proxy] Gemini stream over %d bytes is not parsed",
+                            GEMINI_ARRAY_MAX_BYTES)
+                if self.window is not None:
+                    await self.window.feed(pending.decode("utf-8", errors="replace"))
+        elif self.window is not None:
+            await self.window.feed(chunk.decode("utf-8", errors="replace"))
+        return chunk
+
+    def _finish_array(self) -> None:
+        if self._array_over or not self._array:
+            return
+        try:
+            items = json.loads(bytes(self._array))
+        except ValueError:
+            return
+        if isinstance(items, dict):
+            items = [items]
+        if isinstance(items, list):
+            for item in items:
+                if isinstance(item, dict):
+                    self._take(item, json.dumps(item))
+
+
 class LLMProxy:
     """Universal proxy for any LLM API that scans all messages.
 
@@ -151,7 +811,26 @@ class LLMProxy:
         "deepseek": "https://api.deepseek.com",
         "together": "https://api.together.xyz",
         "cohere": "https://api.cohere.ai",
+        # Local Ollama server, OpenAI-compatible under /v1; no API key.
+        "ollama": "http://localhost:11434",
     }
+
+    # Providers known to accept stream_options.include_usage on streaming
+    # chat completions. Only those the code already relies on; the proxy
+    # adds the option for these when the client did not.
+    STREAM_INCLUDE_USAGE = {
+        "openai": True,
+    }
+
+    # Hosts that answered 400 to the added stream_options; process lifetime.
+    _INCLUDE_USAGE_REJECTED: set = set()
+
+    # Encodings the proxy asks the upstream for, instead of the client's.
+    UPSTREAM_ACCEPT_ENCODING = _decodable_encodings()
+
+    @classmethod
+    def supports_include_usage(cls, provider: str) -> bool:
+        return bool(cls.STREAM_INCLUDE_USAGE.get(provider, False))
 
     # Pre-compiled regexes for context/prompt separation (hot path)
     _META_PREFIX_RE = re.compile(
@@ -184,6 +863,7 @@ class LLMProxy:
         "deepseek": "/v1",
         "together": "/v1",
         "cohere": "/v1",
+        "ollama": "/v1",
     }
 
     def __init__(
@@ -398,62 +1078,17 @@ class LLMProxy:
         (OpenAI's final chunk or response.completed event contains full usage).
         Returns synthesised JSON bytes, or None if no usage found.
         """
-        import json as _json
         try:
-            text = sse_body.decode("utf-8", errors="replace")
-            lines = text.splitlines()
-
-            if provider == "anthropic":
-                # Anthropic SSE splits usage across two events:
-                #   message_start → input_tokens, cache_read_input_tokens, model
-                #   message_delta → output_tokens
-                # Scan all lines and merge.
-                input_tokens = 0
-                output_tokens = 0
-                cached_tokens = 0
-                model_id = ""
-                for line in lines:
-                    if not line.startswith("data: "):
-                        continue
-                    try:
-                        chunk = _json.loads(line[6:])
-                        t = chunk.get("type", "")
-                        if t == "message_start":
-                            msg = chunk.get("message", {})
-                            model_id = msg.get("model", model_id)
-                            usage = msg.get("usage", {})
-                            input_tokens = usage.get("input_tokens", input_tokens)
-                            cached_tokens = usage.get("cache_read_input_tokens", cached_tokens)
-                        elif t == "message_delta":
-                            usage = chunk.get("usage", {})
-                            output_tokens = usage.get("output_tokens", output_tokens)
-                    except Exception:
-                        # best effort: a failure here must not interrupt the caller
-                        pass
-                if input_tokens or output_tokens:
-                    return _json.dumps({
-                        "model": model_id,
-                        "usage": {
-                            "input_tokens": input_tokens,
-                            "output_tokens": output_tokens,
-                            "cache_read_input_tokens": cached_tokens,
-                        },
-                    }).encode()
-                return None
-
-            # Default: reverse-scan for last data line with usage fields.
-            # Works for OpenAI Chat (final chunk), OpenAI Responses API
-            # (response.completed event), Gemini, Groq, Mistral, Cohere, Ollama.
-            usage_keys = ("prompt_tokens", "input_tokens", "output_tokens", "usageMetadata", "prompt_eval_count", "response.completed")
-            for line in reversed(lines):
-                if line.startswith("data: ") and line != "data: [DONE]":
-                    json_str = line[6:]
-                    if any(k in json_str for k in usage_keys):
-                        return json_str.encode("utf-8")
+            parser = SSEEventParser()
+            usage = _StreamUsage(provider)
+            for ev in parser.feed(sse_body) + parser.close():
+                data = ev.json()
+                if data is not None:
+                    usage.add(data, ev.data)
+            return usage.body()
         except Exception:
             # best effort: a failure here must not interrupt the caller
-            pass
-        return None
+            return None
 
     async def get_http_client(self) -> httpx.AsyncClient:
         """Get or create shared HTTP client."""
@@ -1434,17 +2069,9 @@ class LLMProxy:
                     print(f"[llm-proxy] 💸 BUDGET EXCEEDED — blocking: {msg}")
                     # Invalidate cache so next check re-evaluates
                     self._budget_cache.pop(agent_id, None)
-                    return Response(
-                        content=json.dumps({
-                            "error": {
-                                "message": f"[SecureVector] {msg}. Request blocked.",
-                                "type": "budget_exceeded",
-                                "code": "budget_exceeded",
-                            }
-                        }),
-                        status_code=429,
-                        media_type="application/json",
-                    )
+                    return self._error_response(
+                        429, f"[SecureVector] {msg}. Request blocked.",
+                        "budget_exceeded", err_type="budget_exceeded")
                 else:
                     print(f"[llm-proxy] ⚠️  BUDGET WARNING: {msg}")
 
@@ -1463,18 +2090,11 @@ class LLMProxy:
                     # local app must not delay the 429 on a path an agent may
                     # be hammering in a loop.
                     asyncio.create_task(self._audit_run_stop(session_id, run_msg))
-                    return Response(
-                        content=json.dumps({
-                            "error": {
-                                "message": f"[SecureVector] {run_msg}. Request blocked; "
-                                           "approve continuation under Cost Settings to resume.",
-                                "type": "run_limit_exceeded",
-                                "code": "run_limit_exceeded",
-                            }
-                        }),
-                        status_code=429,
-                        media_type="application/json",
-                    )
+                    return self._error_response(
+                        429,
+                        f"[SecureVector] {run_msg}. Request blocked; "
+                        "approve continuation under Cost Settings to resume.",
+                        "run_limit_exceeded", err_type="run_limit_exceeded")
                 else:
                     print(f"[llm-proxy] ⚠️  RUN LIMIT WARNING: {run_msg}")
 
@@ -1488,8 +2108,10 @@ class LLMProxy:
             input_text = re.sub(r'\[message_id:\s*[^\]]+\]', '', input_text).strip()
             if input_text:
                 self.stats["scanned"] += 1
-                preview = input_text[:200].replace('\n', ' ')
-                print(f"[llm-proxy] 🔍 Scanning input ({len(input_text)} chars): {preview}...")
+                # Sizes only: prompt text never goes into INFO logs or the console.
+                print(f"[llm-proxy] 🔍 Scanning input ({len(input_text)} chars)")
+                if logger.isEnabledFor(logging.DEBUG):
+                    logger.debug("[llm-proxy] input preview: %s", _redacted_preview(input_text))
 
                 # Check block mode first to record correct action
                 settings = await self.check_settings()
@@ -1497,6 +2119,9 @@ class LLMProxy:
                 action = "blocked" if will_block else "logged"
 
                 result = await self.scan_message(input_text, is_llm_response=False, action_taken=action)
+                logger.info("[llm-proxy] input scan provider=%s chars=%d verdict=%s",
+                            self.provider, len(input_text),
+                            "threat" if result.get("is_threat") else "clean")
 
                 if result.get("is_threat"):
                     self.stats["threats_detected"] += 1
@@ -1520,18 +2145,7 @@ class LLMProxy:
                             msg = f"Request blocked by SecureVector: {threat_type} detected (risk: {risk_score}%)"
                             code = "blocked_by_securevector"
 
-                        error_response = {
-                            "error": {
-                                "message": msg,
-                                "type": "security_error",
-                                "code": code,
-                            }
-                        }
-                        return Response(
-                            content=json.dumps(error_response),
-                            status_code=400,
-                            media_type="application/json",
-                        )
+                        return self._error_response(400, msg, code)
                 else:
                     print(f"[llm-proxy] ✓ Input clean - forwarding to {self.target_url}")
         else:
@@ -1543,6 +2157,9 @@ class LLMProxy:
         headers = dict(request.headers)
         headers.pop("host", None)
         headers.pop("content-length", None)
+        # Ask only for encodings this proxy can decode, so responses can be
+        # scanned and re-framed; the client's own list is not forwarded.
+        headers["accept-encoding"] = self.UPSTREAM_ACCEPT_ENCODING
 
         # Auto-prepend API version prefix if missing from path
         # e.g. /responses → /v1/responses for OpenAI
@@ -1553,6 +2170,10 @@ class LLMProxy:
 
         # Forward request to LLM provider
         target = f"{self.target_url}{path}"
+
+        # Original query string (Gemini's alt=sse included)
+        if request.url.query:
+            target += f"?{request.url.query}"
 
         # Special handling for Gemini: API key must be in query parameter, not header
         if self.provider == "gemini":
@@ -1571,29 +2192,50 @@ class LLMProxy:
 
             # Append API key as query parameter (required by Gemini)
             if api_key:
-                separator = "&" if "?" in target or request.url.query else "?"
+                separator = "&" if "?" in target else "?"
                 target += f"{separator}key={api_key}"
                 # Remove Authorization header - Gemini doesn't use it
                 headers.pop("authorization", None)
             else:
                 logger.warning("[llm-proxy] No Gemini API key found. Set GEMINI_API_KEY or GOOGLE_API_KEY environment variable, or pass via Authorization header.")
 
-        # Add original query string for non-Gemini providers
-        if request.url.query and self.provider != "gemini":
-            target += f"?{request.url.query}"
-
         try:
             client = await self.get_http_client()
 
-            # Check if streaming
-            is_streaming = body_dict.get("stream", False)
+            # Check if streaming. Gemini says so in the path and query, not the body.
+            stream_format = "sse"
+            is_streaming = bool(body_dict.get("stream", False)) if isinstance(body_dict, dict) else False
+            if self.provider == "gemini" and ":streamGenerateContent" in path:
+                is_streaming = True
+                if "alt=sse" not in (request.url.query or ""):
+                    stream_format = "json_array"
+            started_at = time.monotonic()
+            logger.info("[llm-proxy] request provider=%s model=%s method=%s bytes=%d stream=%s",
+                        self.provider, _model_name(body_dict), method, len(body_bytes or b""),
+                        is_streaming)
 
             if is_streaming:
+                # Ask for the final usage chunk so the stream's cost can be
+                # recorded; it is kept from the client unless it asked too.
+                hide_usage_chunk = False
+                original_body = body_bytes
+                if (self.supports_include_usage(self.provider)
+                        and urlparse(self.target_url).hostname not in self._INCLUDE_USAGE_REJECTED
+                        and path.rstrip("/").endswith("/chat/completions")):
+                    stream_options = body_dict.get("stream_options")
+                    if not (isinstance(stream_options, dict) and stream_options.get("include_usage")):
+                        new_options = dict(stream_options) if isinstance(stream_options, dict) else {}
+                        new_options["include_usage"] = True
+                        body_bytes = json.dumps({**body_dict, "stream_options": new_options}).encode()
+                        hide_usage_chunk = True
                 # Handle streaming response
                 return await self.handle_streaming_request(
                     client, method, target, headers, body_bytes,
                     input_context=input_context,
                     agent_id=agent_id,
+                    hide_usage_chunk=hide_usage_chunk,
+                    original_body=original_body,
+                    stream_format=stream_format,
                 )
             else:
                 # Handle regular request
@@ -1603,6 +2245,19 @@ class LLMProxy:
                     headers=headers,
                     content=body_bytes,
                 )
+                logger.info("[llm-proxy] response provider=%s status=%d bytes=%d elapsed_ms=%d",
+                            self.provider, response.status_code, len(response.content),
+                            int((time.monotonic() - started_at) * 1000))
+
+                if 300 <= response.status_code < 400:
+                    return self._redirect_refused()
+
+                settings = await self.check_settings()
+                if _undecodable_encoding(response.headers):
+                    # httpx leaves unknown encodings undecoded: these are the
+                    # upstream's compressed bytes, which cannot be scanned.
+                    return self._undecodable_response(response.content, response.status_code,
+                                                      response.headers, settings)
 
                 # Scan response for output threats
                 response_text = response.text
@@ -1626,18 +2281,12 @@ class LLMProxy:
                                     # Block output if block mode is enabled
                                     if will_block:
                                         self.stats["blocked"] += 1
-                                        print(f"[llm-proxy] 🚫 OUTPUT BLOCKED - not delivering to client")
-                                        error_response = {
-                                            "error": {
-                                                "message": f"Response blocked by SecureVector: {threat_type} detected in LLM output (risk: {risk_score}%)",
-                                                "type": "security_error",
-                                                "code": "output_blocked_by_securevector",
-                                            }
-                                        }
-                                        return Response(
-                                            content=json.dumps(error_response),
-                                            status_code=400,
-                                            media_type="application/json",
+                                        print("[llm-proxy] 🚫 OUTPUT BLOCKED - not delivering to client")
+                                        return self._error_response(
+                                            400,
+                                            f"Response blocked by SecureVector: {threat_type} detected "
+                                            f"in LLM output (risk: {risk_score}%)",
+                                            "output_blocked_by_securevector",
                                         )
                         # Tool permission enforcement (after output scan)
                         settings = await self.check_settings()
@@ -1647,11 +2296,10 @@ class LLMProxy:
                             )
                             if blocked:
                                 # Return modified response with blocked tools stripped
-                                modified_content = json.dumps(response_dict)
-                                return Response(
-                                    content=modified_content.encode(),
-                                    status_code=response.status_code,
-                                    headers=dict(response.headers),
+                                return _rewritten_response(
+                                    json.dumps(response_dict).encode(),
+                                    response.status_code,
+                                    _safe_response_headers(response.headers),
                                 )
                     except json.JSONDecodeError:
                         # malformed value; keep the default
@@ -1664,93 +2312,169 @@ class LLMProxy:
                                           session_id=session_id)
                     )
 
-                # Strip encoding headers: httpx auto-decompresses the body
-                # but keeps content-encoding in headers; forwarding both
-                # causes downstream clients to try double-decompression.
-                resp_headers = dict(response.headers)
-                resp_headers.pop("content-encoding", None)
-                resp_headers.pop("content-length", None)
-                resp_headers.pop("transfer-encoding", None)
-
-                return Response(
-                    content=response.content,
-                    status_code=response.status_code,
-                    headers=resp_headers,
-                )
+                # httpx auto-decompresses the body but keeps content-encoding
+                # in headers; the body is re-framed with a correct length.
+                return _rewritten_response(response.content, response.status_code,
+                                           _safe_response_headers(response.headers))
 
         except httpx.RequestError as e:
             # Log type only — avoid exposing full URL which may contain API keys (e.g. Gemini key= param)
             logger.error(f"[llm-proxy] Request error ({type(e).__name__}): failed to connect to LLM provider")
-            return Response(
-                content=json.dumps({"error": {"message": "Failed to connect to LLM provider"}}),
-                status_code=502,
-                media_type="application/json",
-            )
+            return self._error_response(
+                502, "Failed to connect to LLM provider", "upstream_unreachable", err_type="api_error")
 
     async def handle_streaming_request(
         self, client: httpx.AsyncClient, method: str, url: str,
-        headers: dict, body: bytes, input_context: str = "", agent_id: str = "unknown-agent"
+        headers: dict, body: bytes, input_context: str = "", agent_id: str = "unknown-agent",
+        hide_usage_chunk: bool = False, original_body: Optional[bytes] = None,
+        stream_format: str = "sse",
     ) -> Response:
         """Handle streaming LLM response.
 
-        When output scanning is ON: buffers the full response, scans it,
-        then delivers or blocks based on block mode setting.
+        The upstream response is opened before anything is returned, so a
+        non-2xx status (401, 429, 500) reaches the client with its own status,
+        body and safe headers instead of inside a 200 stream.
 
-        When output scanning is OFF: streams through in real-time without scanning.
+        When output scanning or tool checks are ON: buffers the full response,
+        scans it, then delivers or blocks. Otherwise streams through.
+
+        ``hide_usage_chunk``: the proxy asked the upstream for a final usage
+        chunk the client did not ask for; that chunk (and the null ``usage``
+        fields it brings on other chunks) is kept from the client.
+        ``original_body`` is the request as the client sent it, used once if
+        the upstream refuses the added option.
+        ``stream_format``: "sse", or "json_array" for Gemini's array stream.
         """
         settings = await self.check_settings()
         should_scan = settings.get("scan_llm_responses")
         should_check_tools = settings.get("tool_permissions_enabled")
 
+        def send(content: bytes):
+            return client.send(
+                client.build_request(method, url, headers=headers, content=content),
+                stream=True,
+            )
+
+        upstream = await send(body)
+        if hide_usage_chunk and upstream.status_code == 400 and original_body is not None:
+            # This target does not take stream_options: retry once as the
+            # client sent it and remember the target for this process.
+            await upstream.aread()
+            await upstream.aclose()
+            host = urlparse(self.target_url).hostname
+            self._INCLUDE_USAGE_REJECTED.add(host)
+            logger.info("[llm-proxy] %s refused stream_options.include_usage; sending without it", host)
+            hide_usage_chunk = False
+            upstream = await send(original_body)
+
+        if 300 <= upstream.status_code < 400:
+            await upstream.aclose()
+            return self._redirect_refused()
+        if not 200 <= upstream.status_code < 300:
+            try:
+                content = await upstream.aread()
+            finally:
+                await upstream.aclose()
+            return _rewritten_response(content, upstream.status_code,
+                                       _safe_response_headers(upstream.headers))
+        if _undecodable_encoding(upstream.headers):
+            if settings.get("block_threats"):
+                await upstream.aclose()
+                return self._undecodable_refused()
+            self._count_unscanned_response()
+
+            async def raw_passthrough():
+                try:
+                    async for chunk in upstream.aiter_raw():
+                        yield chunk
+                finally:
+                    await upstream.aclose()
+
+            raw_headers = _stream_headers(upstream.headers)
+            raw_headers["content-encoding"] = upstream.headers["content-encoding"]
+            return StreamingResponse(raw_passthrough(), status_code=upstream.status_code,
+                                     headers=raw_headers)
+
         if should_scan or should_check_tools:
             # Buffer full response to scan output and/or enforce tool permissions
-            return await self._handle_streaming_buffered(client, method, url, headers, body, input_context, agent_id)
-        else:
-            # PASSTHROUGH MODE: Stream through without buffering
-            return await self._handle_streaming_passthrough(client, method, url, headers, body, input_context, agent_id)
+            return await self._handle_streaming_buffered(
+                upstream, settings, body, input_context, agent_id, hide_usage_chunk, stream_format)
+        # PASSTHROUGH MODE: Stream through without buffering
+        return self._handle_streaming_passthrough(
+            upstream, body, input_context, agent_id, hide_usage_chunk, stream_format)
+
+    def _session_from_body(self, body: bytes) -> Optional[str]:
+        try:
+            req_body = json.loads(body) if body else None
+        except Exception:
+            req_body = None
+        return self._derive_session_id(req_body) if isinstance(req_body, dict) and req_body else None
+
+    def _count_unscanned_events(self, n: int) -> None:
+        if n:
+            self.stats["unscanned_events"] = self.stats.get("unscanned_events", 0) + n
 
     async def _handle_streaming_buffered(
-        self, client: httpx.AsyncClient, method: str, url: str,
-        headers: dict, body: bytes, input_context: str = "", agent_id: str = "unknown-agent"
+        self, upstream: httpx.Response, settings: dict, body: bytes,
+        input_context: str = "", agent_id: str = "unknown-agent",
+        hide_usage_chunk: bool = False, stream_format: str = "sse",
     ) -> Response:
         """Buffer streaming response, scan, then deliver or block."""
-        accumulated_text = ""
-        all_chunks = []
-
-        settings = await self.check_settings()
+        replay: list[bytes] = []
         will_block = settings.get("block_threats", False)
+        # Block mode scans text too large to parse in overlapping windows.
+        window = (_WindowScanner(self.scan_message)
+                  if will_block and settings.get("scan_llm_responses") else None)
+        reader = _StreamReader(self, stream_format, hide_usage_chunk, window, keep_events=True)
 
         # Session id for tool-permission attribution on the buffered-stream path
         # (mirrors the non-streaming path's self._derive_session_id(body_dict)).
-        # Parsed from the request body; None if there's nothing to anchor on.
-        try:
-            _req_body = json.loads(body) if body else None
-        except Exception:
-            _req_body = None
-        session_id = self._derive_session_id(_req_body) if _req_body else None
+        session_id = self._session_from_body(body)
 
         print("[llm-proxy] 🛡️ Buffering stream for output scan...")
 
-        async with client.stream(method, url, headers=headers, content=body) as response:
-            async for chunk in response.aiter_bytes():
-                all_chunks.append(chunk)
-                try:
-                    chunk_str = chunk.decode("utf-8")
-                    for line in chunk_str.split("\n"):
-                        if line.startswith("data: ") and line != "data: [DONE]":
-                            data = json.loads(line[6:])
-                            text = self.extract_response_text(data)
-                            if text:
-                                accumulated_text += text
-                except Exception:
-                    # best effort: a failure here must not interrupt the caller
-                    pass
+        try:
+            async for chunk in upstream.aiter_bytes():
+                replay.append(await reader.feed(chunk))
+                if reader.too_large or (window and (window.threat or window.failed)):
+                    break
+            if not reader.too_large:
+                replay.append(await reader.finish())
+        except Exception as e:  # noqa: BLE001 - any upstream failure ends the request cleanly
+            logger.warning(f"[llm-proxy] Upstream stream failed ({type(e).__name__})")
+            return self._error_response(
+                502, "SecureVector could not read the full response from the LLM provider.",
+                "upstream_stream_error", err_type="api_error")
+        finally:
+            await upstream.aclose()
 
+        if reader.too_large:
+            return self._error_response(
+                502, "SecureVector stopped a response with a single event over 16 MB.",
+                "response_event_too_large", err_type="api_error")
+        if window is not None and window.failed:
+            return self._error_response(
+                502, "SecureVector could not scan a large part of the response.",
+                "scan_unavailable_blocked", err_type="api_error")
+        if window is not None and window.threat:
+            self.stats["blocked"] += 1
+            threat_type = window.threat.get("threat_type", "unknown")
+            return self._error_response(
+                400,
+                f"SecureVector blocked this response: {threat_type} detected in the LLM output.",
+                "output_blocked_by_securevector",
+            )
+        if window is None:
+            self._count_unscanned_events(reader.unscanned)
+
+        accumulated_text = reader.text()
         # Scan accumulated text (strip echoed sensitive tokens from input context)
         if accumulated_text:
             scan_text = self.strip_echoed_sensitive_tokens(accumulated_text, input_context)
             action = "blocked" if will_block else "logged"
             result = await self.scan_message(scan_text, is_llm_response=True, action_taken=action)
+            logger.info("[llm-proxy] output scan provider=%s chars=%d verdict=%s", self.provider,
+                        len(accumulated_text), "threat" if result.get("is_threat") else "clean")
             if result.get("is_threat"):
                 threat_type = result.get("threat_type", "unknown")
                 risk_score = result.get("risk_score", 0)
@@ -1759,237 +2483,246 @@ class LLMProxy:
                 if will_block:
                     self.stats["blocked"] += 1
                     print(f"[llm-proxy] 🚫 OUTPUT BLOCKED (streamed): {threat_type} (risk: {risk_score}%)")
-                    error_response = {
-                        "error": {
-                            "message": f"Response blocked by SecureVector: {threat_type} detected in LLM output (risk: {risk_score}%)",
-                            "type": "security_error",
-                            "code": "output_blocked_by_securevector",
-                        }
-                    }
-                    return Response(
-                        content=json.dumps(error_response),
-                        status_code=400,
-                        media_type="application/json",
+                    return self._error_response(
+                        400,
+                        f"SecureVector blocked this response: {threat_type} detected in the LLM output "
+                        f"(risk: {risk_score}%).",
+                        "output_blocked_by_securevector",
                     )
             else:
                 print("[llm-proxy] ✓ Output clean")
 
         # Tool permission enforcement on buffered stream
         if settings.get("tool_permissions_enabled"):
-            from securevector.core.tool_permissions.parser import extract_tool_calls
+            blocked_names = await self._stream_tool_denials(reader.events, settings, session_id)
+            if blocked_names:
+                names = ", ".join(blocked_names)
+                return self._error_response(
+                    403,
+                    f"SecureVector blocked the tool call {names} by tool policy.",
+                    "tool_blocked_by_securevector",
+                )
 
-            # Join ALL chunks before parsing — httpx may split a single SSE event
-            # across multiple byte chunks, causing json.loads to fail on fragments
-            full_stream = b"".join(all_chunks).decode("utf-8", errors="replace")
-            found_tool_calls = []
-            # Accumulate streaming argument fragments by tool call index per provider
-            _anthropic_args_by_index: dict[int, str] = {}   # Anthropic input_json_delta
-            _openai_args_by_index: dict[int, str] = {}      # OpenAI chat delta.tool_calls[].function.arguments
-            _responses_args_by_index: dict[int, str] = {}   # OpenAI Responses API function_call_arguments.done
-            _cohere_args_by_index: dict[int, str] = {}      # Cohere tool-call-delta
-            _cohere_name_by_index: dict[int, str] = {}      # Cohere tool-call-start name
-            for line in full_stream.split("\n"):
-                if not line.startswith("data: ") or line == "data: [DONE]":
-                    continue
-                try:
-                    data = json.loads(line[6:])
-                    event_type = data.get("type", "")
-                    # Skip extract_tool_calls for Cohere streaming events — handled manually below
-                    # to avoid double-counting. Covers both v2 (tool-call-*) and v1/v2
-                    # tool-calls-generation events that carry a top-level tool_calls list.
-                    if event_type not in ("tool-call-start", "tool-call-delta", "tool-call-end", "tool-calls-generation"):
-                        found_tool_calls.extend(extract_tool_calls(data))
-
-                    # Anthropic: input_json_delta fragments
-                    if event_type == "content_block_delta":
-                        delta = data.get("delta", {})
-                        if delta.get("type") == "input_json_delta":
-                            idx = data.get("index", 0)
-                            _anthropic_args_by_index[idx] = (
-                                _anthropic_args_by_index.get(idx, "") + delta.get("partial_json", "")
-                            )
-
-                    # OpenAI chat completions: delta.tool_calls[].function.arguments fragments
-                    for choice in data.get("choices", []):
-                        for tc_delta in (choice.get("delta") or {}).get("tool_calls", []):
-                            idx = tc_delta.get("index", 0)
-                            frag = (tc_delta.get("function") or {}).get("arguments", "")
-                            if frag:
-                                _openai_args_by_index[idx] = _openai_args_by_index.get(idx, "") + frag
-
-                    # OpenAI Responses API: function_call_arguments.done has the full assembled args
-                    if event_type == "response.function_call_arguments.done":
-                        idx = data.get("output_index", 0)
-                        full_args = data.get("arguments", "")
-                        if full_args:
-                            _responses_args_by_index[idx] = full_args
-
-                    # Cohere: tool-call-start captures name; tool-call-delta accumulates args
-                    if event_type == "tool-call-start":
-                        idx = data.get("index", 0)
-                        tc_info = (data.get("delta") or {}).get("message", {}).get("tool_calls", {})
-                        name = (tc_info.get("function") or {}).get("name", "")
-                        if name:
-                            _cohere_name_by_index[idx] = name
-                    elif event_type == "tool-call-delta":
-                        idx = data.get("index", 0)
-                        frag = ((data.get("delta") or {}).get("message", {})
-                                .get("tool_calls", {}).get("function", {}).get("arguments", ""))
-                        if frag:
-                            _cohere_args_by_index[idx] = _cohere_args_by_index.get(idx, "") + frag
-                except Exception:
-                    continue
-
-            # Add Cohere streaming tool calls (not captured by extract_tool_calls)
-            if _cohere_name_by_index:
-                from securevector.core.tool_permissions.parser import ToolCall as _TC
-                import hashlib as _hashlib
-                for idx, name in _cohere_name_by_index.items():
-                    assembled = _cohere_args_by_index.get(idx, "{}")
-                    args_hash = _hashlib.sha256(assembled.encode()).hexdigest()[:16]
-                    found_tool_calls.append(_TC(
-                        function_name=name,
-                        arguments_hash=args_hash,
-                        arguments=assembled,
-                        provider_format="cohere",
-                        index=idx,
-                    ))
-
-            # Patch tool call arguments with fully-assembled args where available
-            for tc in found_tool_calls:
-                if tc.provider_format == "anthropic" and tc.index is not None:
-                    assembled = _anthropic_args_by_index.get(tc.index, "")
-                    if assembled:
-                        tc.arguments = assembled
-                elif tc.provider_format == "openai" and tc.index is not None:
-                    # Responses API done event takes priority over chat delta accumulation
-                    assembled = _responses_args_by_index.get(tc.index) or _openai_args_by_index.get(tc.index, "")
-                    if assembled:
-                        tc.arguments = assembled
-
-            def _safe_json(s: str) -> dict:
-                """Parse a JSON string into a dict, returning {} on any parse error."""
-                if not s or s in ("{}", ""):
-                    return {}
-                try:
-                    return json.loads(s)
-                except (json.JSONDecodeError, ValueError):
-                    return {}
-
-            if found_tool_calls:
-                print(f"[llm-proxy] 🔧 Tool permission check: {len(found_tool_calls)} tool call(s)")
-            if found_tool_calls:
-                for tc in found_tool_calls:
-                    print(f"[llm-proxy]   → {tc.function_name} ({tc.provider_format})")
-                # Build a synthetic complete-format response so _evaluate_tool_permissions
-                # can apply its full logic (rate limiting, logging, denial construction).
-                is_anthropic = any(tc.provider_format == "anthropic" for tc in found_tool_calls)
-                if is_anthropic:
-                    synthetic = {
-                        "type": "message",
-                        "role": "assistant",
-                        "content": [
-                            {
-                                "type": "tool_use",
-                                "id": tc.tool_call_id or f"toolu_{i}",
-                                "name": tc.function_name,
-                                "input": _safe_json(tc.arguments),
-                            }
-                            for i, tc in enumerate(found_tool_calls)
-                        ],
-                    }
-                else:
-                    synthetic = {
-                        "choices": [{
-                            "message": {
-                                "role": "assistant",
-                                "tool_calls": [
-                                    {
-                                        "id": tc.tool_call_id or f"call_{i}",
-                                        "type": "function",
-                                        "function": {
-                                            "name": tc.function_name,
-                                            "arguments": tc.arguments or "{}",
-                                        },
-                                    }
-                                    for i, tc in enumerate(found_tool_calls)
-                                ],
-                            }
-                        }]
-                    }
-
-                modified, blocked, _ = await self._evaluate_tool_permissions(synthetic, settings, session_id)
-                if blocked:
-                    # Return denial as non-streaming response — stream is already buffered
-                    return Response(
-                        content=json.dumps(modified).encode(),
-                        status_code=200,
-                        media_type="application/json",
-                    )
-
-        # Record cost from buffered stream (use last non-empty chunk that has usage data)
-        if all_chunks:
-            full_body = b"".join(all_chunks)
+        # Record cost from the stream's usage events
+        usage_body = reader.usage.body()
+        if usage_body:
             asyncio.create_task(
-                self._record_cost(self.provider, agent_id, full_body,
-                                  session_id=session_id)
+                self._record_cost(self.provider, agent_id, usage_body, session_id=session_id)
             )
 
         # Deliver buffered stream
         async def replay_chunks():
-            for chunk in all_chunks:
-                yield chunk
+            for chunk in replay:
+                if chunk:
+                    yield chunk
 
         return StreamingResponse(
             replay_chunks(),
-            media_type="text/event-stream",
+            status_code=upstream.status_code,
+            headers=_stream_headers(upstream.headers),
         )
 
-    async def _handle_streaming_passthrough(
-        self, client: httpx.AsyncClient, method: str, url: str,
-        headers: dict, body: bytes, input_context: str = "",
-        agent_id: str = "unknown-agent",
+    async def _stream_tool_denials(self, stream_events: list, settings: dict,
+                                   session_id: Optional[str]) -> list:
+        """Rebuild tool calls from parsed stream events and evaluate them.
+        Returns the names of blocked tools (empty when nothing is blocked)."""
+        from securevector.core.tool_permissions.parser import extract_tool_calls
+
+        found_tool_calls = []
+        # Accumulate streaming argument fragments by tool call index per provider
+        _anthropic_args_by_index: dict[int, str] = {}   # Anthropic input_json_delta
+        _openai_args_by_index: dict[int, str] = {}      # OpenAI chat delta.tool_calls[].function.arguments
+        _responses_args_by_index: dict[int, str] = {}   # OpenAI Responses API function_call_arguments.done
+        _cohere_args_by_index: dict[int, str] = {}      # Cohere tool-call-delta
+        _cohere_name_by_index: dict[int, str] = {}      # Cohere tool-call-start name
+        for data in stream_events:
+            try:
+                event_type = data.get("type", "")
+                # Skip extract_tool_calls for Cohere streaming events — handled manually below
+                # to avoid double-counting. Covers both v2 (tool-call-*) and v1/v2
+                # tool-calls-generation events that carry a top-level tool_calls list.
+                if event_type not in ("tool-call-start", "tool-call-delta", "tool-call-end", "tool-calls-generation"):
+                    found_tool_calls.extend(extract_tool_calls(data))
+
+                # Anthropic: input_json_delta fragments
+                if event_type == "content_block_delta":
+                    delta = data.get("delta", {})
+                    if delta.get("type") == "input_json_delta":
+                        idx = data.get("index", 0)
+                        _anthropic_args_by_index[idx] = (
+                            _anthropic_args_by_index.get(idx, "") + delta.get("partial_json", "")
+                        )
+
+                # OpenAI chat completions: delta.tool_calls[].function.arguments fragments
+                for choice in data.get("choices", []) or []:
+                    for tc_delta in (choice.get("delta") or {}).get("tool_calls", []) or []:
+                        idx = tc_delta.get("index", 0)
+                        frag = (tc_delta.get("function") or {}).get("arguments", "")
+                        if frag:
+                            _openai_args_by_index[idx] = _openai_args_by_index.get(idx, "") + frag
+
+                # OpenAI Responses API: function_call_arguments.done has the full assembled args
+                if event_type == "response.function_call_arguments.done":
+                    idx = data.get("output_index", 0)
+                    full_args = data.get("arguments", "")
+                    if full_args:
+                        _responses_args_by_index[idx] = full_args
+
+                # Cohere: tool-call-start captures name; tool-call-delta accumulates args
+                if event_type == "tool-call-start":
+                    idx = data.get("index", 0)
+                    tc_info = (data.get("delta") or {}).get("message", {}).get("tool_calls", {})
+                    name = (tc_info.get("function") or {}).get("name", "")
+                    if name:
+                        _cohere_name_by_index[idx] = name
+                elif event_type == "tool-call-delta":
+                    idx = data.get("index", 0)
+                    frag = ((data.get("delta") or {}).get("message", {})
+                            .get("tool_calls", {}).get("function", {}).get("arguments", ""))
+                    if frag:
+                        _cohere_args_by_index[idx] = _cohere_args_by_index.get(idx, "") + frag
+            except Exception:
+                continue
+
+        # Add Cohere streaming tool calls (not captured by extract_tool_calls)
+        if _cohere_name_by_index:
+            from securevector.core.tool_permissions.parser import ToolCall as _TC
+            import hashlib as _hashlib
+            for idx, name in _cohere_name_by_index.items():
+                assembled = _cohere_args_by_index.get(idx, "{}")
+                args_hash = _hashlib.sha256(assembled.encode()).hexdigest()[:16]
+                found_tool_calls.append(_TC(
+                    function_name=name,
+                    arguments_hash=args_hash,
+                    arguments=assembled,
+                    provider_format="cohere",
+                    index=idx,
+                ))
+
+        # Patch tool call arguments with fully-assembled args where available
+        for tc in found_tool_calls:
+            if tc.provider_format == "anthropic" and tc.index is not None:
+                assembled = _anthropic_args_by_index.get(tc.index, "")
+                if assembled:
+                    tc.arguments = assembled
+            elif tc.provider_format == "openai" and tc.index is not None:
+                # Responses API done event takes priority over chat delta accumulation
+                assembled = _responses_args_by_index.get(tc.index) or _openai_args_by_index.get(tc.index, "")
+                if assembled:
+                    tc.arguments = assembled
+
+        def _safe_json(s: str) -> dict:
+            """Parse a JSON string into a dict, returning {} on any parse error."""
+            if not s or s in ("{}", ""):
+                return {}
+            try:
+                return json.loads(s)
+            except (json.JSONDecodeError, ValueError):
+                return {}
+
+        if not found_tool_calls:
+            return []
+        print(f"[llm-proxy] 🔧 Tool permission check: {len(found_tool_calls)} tool call(s)")
+        for tc in found_tool_calls:
+            print(f"[llm-proxy]   → {tc.function_name} ({tc.provider_format})")
+        # Build a synthetic complete-format response so _evaluate_tool_permissions
+        # can apply its full logic (rate limiting, logging, denial construction).
+        is_anthropic = any(tc.provider_format == "anthropic" for tc in found_tool_calls)
+        if is_anthropic:
+            synthetic = {
+                "type": "message",
+                "role": "assistant",
+                "content": [
+                    {
+                        "type": "tool_use",
+                        "id": tc.tool_call_id or f"toolu_{i}",
+                        "name": tc.function_name,
+                        "input": _safe_json(tc.arguments),
+                    }
+                    for i, tc in enumerate(found_tool_calls)
+                ],
+            }
+        else:
+            synthetic = {
+                "choices": [{
+                    "message": {
+                        "role": "assistant",
+                        "tool_calls": [
+                            {
+                                "id": tc.tool_call_id or f"call_{i}",
+                                "type": "function",
+                                "function": {
+                                    "name": tc.function_name,
+                                    "arguments": tc.arguments or "{}",
+                                },
+                            }
+                            for i, tc in enumerate(found_tool_calls)
+                        ],
+                    }
+                }]
+            }
+
+        _modified, blocked, _ = await self._evaluate_tool_permissions(synthetic, settings, session_id)
+        return list(blocked or [])
+
+    def _handle_streaming_passthrough(
+        self, upstream: httpx.Response, body: bytes, input_context: str = "",
+        agent_id: str = "unknown-agent", hide_usage_chunk: bool = False,
+        stream_format: str = "sse",
     ) -> StreamingResponse:
-        """Stream through in real-time; record cost and scan after stream exhausts."""
-        accumulated_text = ""
-        all_chunks: list[bytes] = []
+        """Stream through in real-time; record cost and scan after stream exhausts.
+
+        Holds at most one SSE event in memory. If the client goes away, the
+        generator is closed, which closes the upstream response; nothing is
+        recorded for a stream that did not finish.
+        """
+        reader = _StreamReader(self, stream_format, hide_usage_chunk, window=None, keep_events=False)
 
         # Run identity for per-run ceilings — same derivation as the other paths.
-        try:
-            _req_body = json.loads(body) if body else None
-        except Exception:
-            _req_body = None
-        session_id = self._derive_session_id(_req_body) if _req_body else None
+        session_id = self._session_from_body(body)
 
         async def stream_generator():
-            nonlocal accumulated_text
+            completed = False
+            try:
+                async for chunk in upstream.aiter_bytes():
+                    kept = await reader.feed(chunk)
+                    if reader.too_large:
+                        break
+                    out = kept if reader.rewrites else chunk
+                    if out:
+                        yield out
+                if reader.too_large:
+                    yield self._sse_error_event(
+                        "SecureVector stopped a response with a single event over 16 MB.",
+                        "response_event_too_large",
+                    )
+                else:
+                    kept = await reader.finish()
+                    if reader.rewrites and kept:
+                        yield kept
+                    completed = True
+            except Exception as e:  # noqa: BLE001 - the response already started
+                logger.warning(f"[llm-proxy] Upstream stream failed ({type(e).__name__})")
+                yield self._sse_error_event(
+                    "SecureVector lost the connection to the LLM provider during the response.",
+                    "upstream_stream_error",
+                )
+            finally:
+                await upstream.aclose()
 
-            async with client.stream(method, url, headers=headers, content=body) as response:
-                async for chunk in response.aiter_bytes():
-                    all_chunks.append(chunk)
-                    try:
-                        chunk_str = chunk.decode("utf-8")
-                        for line in chunk_str.split("\n"):
-                            if line.startswith("data: ") and line != "data: [DONE]":
-                                data = json.loads(line[6:])
-                                text = self.extract_response_text(data)
-                                if text:
-                                    accumulated_text += text
-                    except Exception:
-                        # best effort: a failure here must not interrupt the caller
-                        pass
-
-                    yield chunk
+            if not completed:
+                return
+            self._count_unscanned_events(reader.unscanned)
 
             # After stream is fully consumed — record cost then scan
-            if all_chunks:
-                full_body = b"".join(all_chunks)
+            usage_body = reader.usage.body()
+            if usage_body:
                 asyncio.create_task(
-                    self._record_cost(self.provider, agent_id, full_body,
-                                      session_id=session_id)
+                    self._record_cost(self.provider, agent_id, usage_body, session_id=session_id)
                 )
 
             # Scan accumulated text after stream completes (logging only)
+            accumulated_text = reader.text()
             if accumulated_text:
                 settings = await self.check_settings()
                 if settings.get("scan_llm_responses"):
@@ -2001,16 +2734,71 @@ class LLMProxy:
 
         return StreamingResponse(
             stream_generator(),
-            media_type="text/event-stream",
+            status_code=upstream.status_code,
+            headers=_stream_headers(upstream.headers),
         )
+
+    def _redirect_refused(self) -> Response:
+        return self._error_response(
+            502, "SecureVector does not follow redirects from the LLM provider.",
+            "upstream_redirect", err_type="api_error")
+
+    def _undecodable_refused(self) -> Response:
+        return self._error_response(
+            502, "SecureVector could not read the provider's response.",
+            "undecodable_response", err_type="api_error")
+
+    def _count_unscanned_response(self) -> None:
+        self.stats["unscanned_responses"] = self.stats.get("unscanned_responses", 0) + 1
+        logger.info("[llm-proxy] response in an encoding this proxy cannot decode passed through unscanned")
+
+    def _undecodable_response(self, content: bytes, status_code: int, upstream_headers,
+                              settings: dict) -> Response:
+        """Upstream used an encoding the proxy cannot decode. Block mode
+        refuses; otherwise the bytes pass unchanged with their encoding."""
+        if settings.get("block_threats"):
+            return self._undecodable_refused()
+        self._count_unscanned_response()
+        headers = _safe_response_headers(upstream_headers)
+        headers["content-encoding"] = upstream_headers["content-encoding"]
+        headers["content-length"] = str(len(content))
+        return Response(content=content, status_code=status_code, headers=headers)
+
+    # -- provider-shaped errors ------------------------------------------
+
+    def _error_payload(self, message: str, code: str, err_type: str) -> dict:
+        if self.provider == "anthropic":
+            return {"type": "error", "error": {"type": err_type, "message": message}}
+        return {"error": {"message": message, "type": err_type, "code": code}}
+
+    def _error_response(self, status: int, message: str, code: str,
+                        err_type: str = "security_error") -> Response:
+        """A non-stream error in the provider's error JSON shape, which the
+        provider SDKs surface as an API error carrying ``message``."""
+        return Response(
+            content=json.dumps(self._error_payload(message, code, err_type)),
+            status_code=status,
+            media_type="application/json",
+        )
+
+    def _sse_error_event(self, message: str, code: str, err_type: str = "api_error") -> bytes:
+        """A final SSE event in the provider's stream error shape."""
+        data = json.dumps(self._error_payload(message, code, err_type)).encode()
+        if self.provider == "anthropic":
+            return b"event: error\ndata: " + data + b"\n\n"
+        return b"data: " + data + b"\n\n"
 
     def create_app(self) -> FastAPI:
         """Create FastAPI application."""
         app = FastAPI(title="SecureVector LLM Proxy")
 
+        @app.get(PROXY_HEALTH_PATH)
+        async def health():
+            return {"service": PROXY_HEALTH_MARKER, "status": "ok", "traffic": TRAFFIC.snapshot()}
+
         @app.api_route("/{path:path}", methods=["GET", "POST", "PUT", "DELETE", "PATCH"])
         async def proxy_all(request: Request, path: str):
-            return await self.handle_request(request)
+            return await _counted(self.handle_request, request)
 
         @app.get("/")
         async def root():
@@ -2079,8 +2867,15 @@ class MultiProviderProxy:
         """Create FastAPI application with multi-provider routing."""
         app = FastAPI(title="SecureVector Multi-Provider LLM Proxy")
 
+        @app.get(PROXY_HEALTH_PATH)
+        async def health():
+            return {"service": PROXY_HEALTH_MARKER, "status": "ok", "traffic": TRAFFIC.snapshot()}
+
         @app.api_route("/{provider}/{path:path}", methods=["GET", "POST", "PUT", "DELETE", "PATCH"])
         async def proxy_with_provider(request: Request, provider: str, path: str):
+            return await _counted(lambda r: _route(r, provider, path), request)
+
+        async def _route(request: Request, provider: str, path: str):
             """Route request to appropriate provider based on path prefix."""
             # Normalize provider name (lowercase, strip spaces)
             provider = provider.lower().strip()
@@ -2162,7 +2957,9 @@ def print_logo():
     print(logo)
 
 
-def main():
+def build_arg_parser() -> argparse.ArgumentParser:
+    """Command line for the standalone proxy. Provider choices come from
+    LLMProxy.PROVIDERS, the one provider table."""
     parser = argparse.ArgumentParser(
         description="SecureVector LLM API Proxy - scans all LLM traffic for threats"
     )
@@ -2222,8 +3019,12 @@ def main():
             "Tool Inventory page can attribute tool calls to the harness."
         ),
     )
+    return parser
 
-    args = parser.parse_args()
+
+def main():
+    logging.basicConfig(level=logging.INFO)
+    args = build_arg_parser().parse_args()
 
     # Auto-detect proxy port and securevector URL from runtime file if not explicitly set
     if args.port is None or args.securevector_url == "http://127.0.0.1:8741":
@@ -2284,6 +3085,13 @@ def main():
     else:
         # Single provider mode
         target_url = args.target_url
+        if target_url:
+            try:
+                app_port = urlparse(args.securevector_url).port or 8741
+                validate_cli_target_url(target_url, app_port)
+            except ValueError as e:
+                print(f"\n[ERROR] {e}")
+                sys.exit(1)
         if not target_url:
             target_url = LLMProxy.PROVIDERS.get(args.provider, "https://api.openai.com")
 

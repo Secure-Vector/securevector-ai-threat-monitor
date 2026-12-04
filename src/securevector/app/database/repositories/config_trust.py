@@ -173,17 +173,30 @@ class ConfigTrustRepository:
         await conn.execute(
             """
             INSERT INTO mod_inventory (mod_key, version, managed, enabled_json, handlers_json, permissions_json,
-                                       manifest_hash, tree_hash, first_seen, last_seen)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                       manifest_hash, tree_hash, exec_hash, first_seen, last_seen)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT (mod_key) DO UPDATE SET
                 version = excluded.version, managed = excluded.managed, enabled_json = excluded.enabled_json,
                 handlers_json = excluded.handlers_json, permissions_json = excluded.permissions_json,
-                manifest_hash = excluded.manifest_hash, tree_hash = excluded.tree_hash, last_seen = excluded.last_seen
+                manifest_hash = excluded.manifest_hash, tree_hash = excluded.tree_hash,
+                exec_hash = excluded.exec_hash, last_seen = excluded.last_seen
             """,
             (mod.key, mod.version, 1 if mod.managed else 0, json.dumps(mod.enabled_scopes),
              json.dumps(mod.handlers), json.dumps(mod.permissions), mod.manifest_hash, mod.tree_hash,
-             first_seen or now, now),
+             mod.exec_hash, first_seen or now, now),
         )
+        await conn.commit()
+
+    async def set_mod_unchecked(self, mod_key: str, unchecked: str) -> None:
+        """The reasons last reported for a mod whose content was not checked in full."""
+        conn = await self.db.connect()
+        await conn.execute("UPDATE mod_inventory SET unchecked = ? WHERE mod_key = ?", (unchecked or None, mod_key))
+        await conn.commit()
+
+    async def update_mod_tree(self, mod_key: str, tree_hash: Optional[str]) -> None:
+        """Silent passes may refresh only the full tree hash of a known mod."""
+        conn = await self.db.connect()
+        await conn.execute("UPDATE mod_inventory SET tree_hash = ? WHERE mod_key = ?", (tree_hash, mod_key))
         await conn.commit()
 
     # --- session checks ---------------------------------------------------------

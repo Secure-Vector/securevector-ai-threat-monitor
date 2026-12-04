@@ -32,7 +32,10 @@ MODULES = {
     "opencode": hooks_opencode,
 }
 
-PAGE = {"host": "127.0.0.1:8741", "origin": "http://127.0.0.1:8741"}
+from securevector.app.server.routes.jit_access import _UI_TOKEN as _PAGE_UI_TOKEN  # noqa: E402
+
+# The page attaches the per-run UI token to plugin install, update and removal.
+PAGE = {"host": "127.0.0.1:8741", "origin": "http://127.0.0.1:8741", "x-sv-ui-token": _PAGE_UI_TOKEN}
 EVIL = {"host": "127.0.0.1:8741", "origin": "https://evil.example"}
 BARE = {"host": "127.0.0.1:8741"}
 

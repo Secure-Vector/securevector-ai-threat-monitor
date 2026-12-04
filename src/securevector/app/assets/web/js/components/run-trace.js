@@ -67,7 +67,8 @@
         /** A remote browser cannot approve this request (device-only rule). */
         remoteDeviceOnly(req) {
             const ra = root.RemoteAccess;
-            return this.remoteSignedIn() && !!(ra.isDeviceOnly && ra.isDeviceOnly(req));
+            // A terminal session request is decided only on this machine.
+            return this.remoteSignedIn() && !!((req && req.origin === 'terminal') || (ra.isDeviceOnly && ra.isDeviceOnly(req)));
         },
 
         esc(s) {
@@ -724,6 +725,8 @@
          *  reason says a credential was read before a network call. */
         denyPrimary(req, span) {
             if (!req) return false;
+            // A terminal session's request: Deny is the default choice.
+            if (req.origin === 'terminal') return true;
             if (this.heldIds(req).includes('cred_then_net')) return true;
             const text = [req.justification, span && span.reason].filter(Boolean).join(' ').toLowerCase();
             return /credential|secret/.test(text) && /network|upload|send|leave|egress/.test(text);
@@ -743,6 +746,9 @@
          *  this exact call with its arguments (a fingerprint). */
         durations(req) {
             const list = this.DURATIONS.filter(d => d[0] !== 'once' || !!(req && req.call_fingerprint));
+            // A terminal session's request can only be allowed once (the
+            // server refuses any other choice).
+            if (req && req.origin === 'terminal') return list.filter(d => d[0] === 'once');
             // From another machine: only what the device allowance permits
             // (Allow once by default).
             const ra = root.RemoteAccess;
@@ -1011,7 +1017,10 @@
             const waiting = d && d.key === 'waiting';
             const badgeExtra = waiting && expiry ? `expires ${this.clock(expiry)}` : '';
             let html = `<div class="rt-ph"><h3>${e(this.toolName(s))}</h3>${d ? this.badge(d, badgeExtra) : ''}${close}</div>`;
-            if (cmd) html += `<pre class="rt-cmd">${e(cmd)}${this.copyBtnHtml()}</pre>`;
+            // A waiting terminal session request shows its full text in the
+            // shared component below, never a cut preview.
+            const termReq = waiting && req && req.origin === 'terminal' && !!root.TerminalRequest;
+            if (cmd && !termReq) html += `<pre class="rt-cmd">${e(cmd)}${this.copyBtnHtml()}</pre>`;
             if (rawCmd && String(rawCmd) !== String(cmd)) html += `<details class="rt-raw"><summary>Raw arguments</summary><pre class="rt-cmd">${e(rawCmd)}${this.copyBtnHtml()}</pre></details>`;
             html += this._dl([
                 rule ? ['Rule', `${e(rule.name)}${rule.id ? ` <span class="rt-mono">${e(rule.id)}${rule.version ? ' ' + e(rule.version) : ''}</span>` : ''}${rule.source ? ` · ${e(rule.source)}` : ''}`, waiting || (d && d.key !== 'used') ? 'rt-warn-t' : ''] : null,
@@ -1039,13 +1048,16 @@
                 html += `<div class="rt-actions" role="group" aria-label="Decide this held call">` +
                     `<button type="button" class="rt-btn primary" data-act="deny" data-req="${e(req.id)}"${busy}>Deny</button></div>` +
                     `<p class="rt-scope rt-locked">${e(root.RemoteAccess.DEVICE_ONLY_NOTE)}</p>`;
+            } else if (termReq) {
+                html += this._terminalHtml(req);
             } else if (waiting) {
                 const primaryDeny = this.denyPrimary(req, s);
                 const busy = this.state(ctx.trace.trace_id).busy ? ' disabled' : '';
                 html += `<div class="rt-actions" role="group" aria-label="Decide this held call">` +
                     `<button type="button" class="rt-btn${primaryDeny ? ' primary' : ''}" data-act="deny" data-req="${e(req.id)}"${busy}>Deny</button>` +
                     this.durations(req).map(([k, l]) => `<button type="button" class="rt-btn${!primaryDeny && k === 'once' ? ' primary' : ''}" data-act="approve" data-dur="${k}" data-req="${e(req.id)}"${busy}>${e(l)}</button>`).join('') +
-                    `</div><p class="rt-scope">${e(this.scopeText(ctx.trace.session_id, req, expiry))}</p>` +
+                    `</div><p class="rt-scope">${e(this.scopeText(ctx.trace.session_id, req, expiry))}` +
+                    `${root.API && root.API.jitRef ? ` Request ${e(root.API.jitRef(req.id))}.` : ''}</p>` +
                     `<p class="rt-scope">${e(this.timedScopeText(ctx.trace.session_id, req))}</p>`;
                 if (!req.call_fingerprint) html += '<p class="rt-scope rt-muted">Allow once is not offered: the held call\'s arguments were not recorded.</p>';
             } else if (d && (d.key === 'used' || d.key === 'once' || d.key === 'approved') && n.grant) {
@@ -1567,12 +1579,32 @@
             const had = a && el.contains && el.contains(a) && a.dataset ? { act: a.dataset.act, req: a.dataset.req, dur: a.dataset.dur } : null;
             el.innerHTML = html;
             el._rtHtml = html;
+            this._mountTerminal(el);
             if (!had || !had.act) return;
             let sel = `[data-act="${this._cssEsc(had.act)}"]`;
             if (had.req) sel += `[data-req="${this._cssEsc(had.req)}"]`;
             if (had.dur) sel += `[data-dur="${this._cssEsc(had.dur)}"]`;
             const b = el.querySelector && el.querySelector(sel);
             if (b && b.focus) b.focus();
+        },
+
+        /** A slot for a terminal session request; `_mountTerminal` fills it
+         *  with the shared component (plain text, Deny and Allow once). */
+        _termReqs: {},
+        _terminalHtml(req) {
+            this._termReqs[req.id] = req;
+            return `<div class="rt-terminal-req" data-terminal-req="${String(req.id).replace(/[^A-Za-z0-9_-]/g, '')}"></div>`;
+        },
+        _mountTerminal(el) {
+            const TR = root.TerminalRequest;
+            if (!TR || !el || !el.querySelectorAll) return;
+            el.querySelectorAll('[data-terminal-req]').forEach((slot) => {
+                const req = this._termReqs[slot.dataset.terminalReq];
+                if (!req || (slot.children && slot.children.length)) return;
+                const card = TR.build(req, { items: [req] });
+                card.querySelectorAll('button[data-act]').forEach((b) => { b.dataset.req = req.id; });
+                slot.appendChild(card);
+            });
         },
 
         /** Forget the kept details rows (page leave). */
@@ -1654,6 +1686,7 @@
             if (strip) strip.innerHTML = this.stripHtml(ctx.gov, st.filter);
             if (tree) tree.innerHTML = this.treeHtml(ctx, st);
             if (panel) panel.innerHTML = this._panel(ctx, st);
+            this._mountTerminal(box);
             this._keepDetail(box, ctx);
             this._reveal(box, st);
             this._ensureFull(box);

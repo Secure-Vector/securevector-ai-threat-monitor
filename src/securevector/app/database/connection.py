@@ -7,7 +7,6 @@ Provides:
 - Database initialization and health checks
 """
 
-import asyncio
 import logging
 import os
 from contextlib import asynccontextmanager
@@ -16,6 +15,7 @@ from typing import AsyncGenerator, Optional
 
 import aiosqlite
 
+from securevector.app.utils.loop_safe import LoopSafeLock
 from securevector.app.utils.platform import get_database_path
 
 logger = logging.getLogger(__name__)
@@ -70,12 +70,12 @@ class DatabaseConnection:
         # keeps both paths working. Asyncio's cooperative single-thread
         # model makes the check + assign race-free without a sync
         # primitive.
-        self._lock: Optional[asyncio.Lock] = None
+        self._lock: Optional[LoopSafeLock] = None
         # Serialises transaction() callers. Every caller shares the one
         # connection, so two overlapping BEGIN ... COMMIT bodies would nest
         # (and one side's ROLLBACK would discard the other's work).
         # Lazy-initialised for the same reason as _lock.
-        self._tx_lock: Optional[asyncio.Lock] = None
+        self._tx_lock: Optional[LoopSafeLock] = None
 
     async def connect(self) -> aiosqlite.Connection:
         """
@@ -85,7 +85,7 @@ class DatabaseConnection:
             Active aiosqlite connection.
         """
         if self._lock is None:
-            self._lock = asyncio.Lock()
+            self._lock = LoopSafeLock()
         async with self._lock:
             if self._connection is None:
                 logger.info(f"Connecting to database: {self.db_path}")
@@ -154,7 +154,7 @@ class DatabaseConnection:
         """
         conn = await self.connect()
         if self._tx_lock is None:
-            self._tx_lock = asyncio.Lock()
+            self._tx_lock = LoopSafeLock()
         async with self._tx_lock:
             # IMMEDIATE takes the write lock up front, so busy_timeout covers
             # a competing writer (another process finishing its shutdown, for

@@ -5,7 +5,7 @@ Users can register their own agent tools (e.g. research, transcribe)
 and control permissions through the same block/allow system as essential tools.
 """
 
-import asyncio
+import contextlib
 import hashlib
 import logging
 import re
@@ -14,6 +14,7 @@ from typing import Optional
 from securevector.app.utils.trace_text import sanitize_trace_text
 from securevector.app.database.connection import DatabaseConnection
 from securevector.app.utils.log_text import log_safe
+from securevector.app.utils.loop_safe import LoopSafeLock
 
 logger = logging.getLogger(__name__)
 
@@ -24,7 +25,38 @@ _AUDIT_GENESIS_HASH = "GENESIS"
 # The app is single-process, so one process-wide asyncio lock makes seq +
 # prev_hash assignment atomic and prevents two concurrent writes from forking
 # the chain on the same seq (the "seq gap" the verifier would flag).
-_AUDIT_WRITE_LOCK = asyncio.Lock()
+_AUDIT_WRITE_LOCK = LoopSafeLock()
+
+
+class _NoLock:
+    async def __aenter__(self):
+        return None
+
+    async def __aexit__(self, *exc):
+        return None
+
+
+_NO_LOCK = _NoLock()
+
+
+@contextlib.asynccontextmanager
+async def _audit_section(db, conn):
+    """The read-tail -> insert section of an audit write. The database's
+    write lock is taken first (BEGIN IMMEDIATE), then the chain lock: the
+    order a tool-call evaluation's commit takes them in (it holds the write
+    lock for its whole transaction), so the two never wait on each other.
+    A commit that already holds both passes straight through."""
+    if getattr(db, "holds_audit_lock", False):
+        yield conn
+        return
+    tx = getattr(db, "transaction", None)
+    if tx is None:
+        async with _AUDIT_WRITE_LOCK:
+            yield conn
+        return
+    async with tx() as tconn:
+        async with _AUDIT_WRITE_LOCK:
+            yield tconn
 
 
 async def _siem_enqueue_tool_audit(
@@ -483,6 +515,14 @@ class CustomToolsRepository:
                 Runs / Map). Metadata only; NOT in the hash chain — same
                 precedent as session_id / device_id.
         """
+        if getattr(self.db, "defer_audit", False):
+            # A tool-call evaluation's commit: the row is written at its end,
+            # in its transaction (routes/egress.py _finish_commit).
+            self.db.deferred.append(dict(
+                tool_id=tool_id, function_name=function_name, action=action, risk=risk, reason=reason,
+                is_essential=is_essential, args_preview=args_preview, runtime_kind=runtime_kind,
+                session_id=session_id, request_id=request_id, span_id=span_id, parent_span_id=parent_span_id))
+            return
         conn = await self.db.connect()
 
         # Serialize read-tail → compute → insert. seq + prev_hash derive from the
@@ -490,7 +530,9 @@ class CustomToolsRepository:
         # SELECT and the INSERT, or both pick the same seq and FORK the chain
         # (the "seq gap" the verifier flags). aiosqlite serializes the INSERTs
         # but not this read-modify-write, so hold a process-wide lock across it.
-        async with _AUDIT_WRITE_LOCK:
+        # A tool-call evaluation's commit holds the lock itself from its
+        # first audit insert to its COMMIT (routes/egress.py _finish_commit).
+        async with _audit_section(self.db, conn) as conn:
             async with conn.execute(
                 "SELECT seq, row_hash FROM tool_call_audit ORDER BY seq DESC LIMIT 1"
             ) as cursor:
@@ -944,7 +986,7 @@ class CustomToolsRepository:
         return {
             "window_days": window_days,
             "summary": summary_out,
-            "by_reason": [dict(r) for r in by_reason] if by_reason else [],
+            "by_reason": [_with_action_rule(dict(r)) for r in by_reason] if by_reason else [],
             "by_tool": [dict(r) for r in by_tool] if by_tool else [],
         }
 
@@ -961,6 +1003,9 @@ class CustomToolsRepository:
             f"DELETE FROM tool_call_audit WHERE id IN ({placeholders})",
             tuple(ids),
         )
+        from securevector.app.database.repositories.feedback_marks import drop_orphans
+
+        await drop_orphans(self.db, "block")
         return len(ids)
 
     async def get_bill_of_tools(self, window_days: int = 7) -> list[dict]:
@@ -1629,4 +1674,28 @@ class CustomToolsRepository:
         count = cursor.rowcount if cursor else 0
         if count > 0:
             logger.info(f"Cleaned up {count} old audit rows (retention: {retention_days} days)")
+            from securevector.app.database.repositories.feedback_marks import drop_orphans
+
+            await drop_orphans(self.db, "block")
         return count
+
+
+# An action-rule stop or hold is audited as "<rule id> (<effect>): <reason>"
+# (egress.py _audit_action). The ledger shows it by the rule's title.
+_ACTION_REASON = re.compile(r"^(sv\.action\.[a-z_]+) \((stop|hold)\): (.*)$", re.S)
+
+
+def _with_action_rule(row: dict) -> dict:
+    """Add rule_id, rule_title, rule_reason and rule_effect to an action-rule row."""
+    m = _ACTION_REASON.match(str(row.get("reason") or ""))
+    if not m:
+        return row
+    try:
+        from securevector.app.services.action_rules import MESSAGES
+        title = (MESSAGES.get(m.group(1)) or {}).get("title")
+    except Exception:  # noqa: BLE001 - the raw reason still shows
+        title = None
+    if not title:
+        return row
+    row.update(rule_id=m.group(1), rule_title=title, rule_reason=m.group(3).strip(), rule_effect=m.group(2))
+    return row

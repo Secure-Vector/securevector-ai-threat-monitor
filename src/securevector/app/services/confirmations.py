@@ -16,10 +16,16 @@ person confirms:
 - Windows and Linux desktop: the "code" method. The shell shows the code in
   a dialog of its own (text only; Return just closes it) and the page asks
   for it, as in web-only mode.
-- Web only: a six-digit code is printed to the terminal that started the app
-  (only when that is a terminal, so it never lands in a redirected file). On
-  macOS a notification also shows it. The page posts it to
-  /api/confirmations/{id}/code: single use, 5 attempts, 120 s.
+- Web only on macOS: the six-digit code is shown in a system notification.
+  The page posts it to /api/confirmations/{id}/code: single use, 5
+  attempts, 120 s.
+- No dialog and no notification (a headless web install on Linux or
+  Windows): the code is printed to the terminal that started the app (only
+  when that is a terminal), as before 6.3.0. A program can create a
+  pseudo-terminal, so this is not proof of a person: `has_person_channel`
+  is False there, and requests from sessions the app did not launch cannot
+  be approved on such an install.
+- The code is never written to a log.
 
 On confirm the original request is replayed through the app in process,
 with a scope key a client cannot send, so the same handler and the same
@@ -43,10 +49,8 @@ Known limits:
 - A process allowed to control the computer (macOS Accessibility, or any
   input injection on Windows and Linux) can click a dialog. Touch ID and the
   account password are not clickable that way.
-- In web-only mode the code is printed to the terminal; anything that can
-  read that terminal (a tmux or screen capture, a terminal log) can read the
-  code. On Linux the code is never passed to notify-send, whose arguments
-  other processes can read.
+- On Linux the code is never passed to notify-send, whose arguments other
+  processes can read.
 """
 
 from __future__ import annotations
@@ -83,6 +87,9 @@ TTL_SECONDS = 120.0
 MAX_ATTEMPTS = 5
 MAX_PENDING = 20
 MAX_PENDING_PER_ROUTE = 3
+# Room for a decision summary: request reference, tool, 120 characters of the
+# command and the working folder.
+SUMMARY_MAX = 360
 # Wrong codes across all confirmations before the code path pauses.
 FAIL_LIMIT = 20
 FAIL_WINDOW = 600.0
@@ -91,6 +98,10 @@ LOCKOUT_TEXT = "Too many wrong codes were entered on this computer. Wait 10 minu
 SCOPE_KEY = "sv.confirmation"
 METHOD_SHELL = "shell"
 METHOD_CODE = "code"
+# Helpers run by absolute system path, never looked up on PATH: a program
+# earlier on PATH must not stand in for the system's own.
+OSASCRIPT = "/usr/bin/osascript"
+NOTIFY_SEND_PATHS = ("/usr/bin/notify-send", "/bin/notify-send")
 
 # The confirming method of the request being applied, read by decisions.audit.
 current_method: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar(
@@ -155,6 +166,7 @@ class Confirmation:
     how: Optional[str] = None
     result: Optional[dict] = None
     code_digest: Optional[bytes] = None
+    code_where: Optional[str] = None       # "window", "notification" or "terminal" for the code method
     scope: Optional[dict] = field(default=None, repr=False)
     body: bytes = field(default=b"", repr=False)
     app: Any = field(default=None, repr=False)
@@ -168,6 +180,8 @@ class ConfirmationPending(HTTPException):
         left = max(0, math.ceil(conf.expires - time.monotonic()))
         self.payload = {"confirmation_id": conf.id, "method": conf.method, "summary": conf.summary,
                         "expires_in": left}
+        if conf.code_where:
+            self.payload["code_where"] = conf.code_where
         super().__init__(status_code=202, detail=self.payload)
 
 
@@ -306,9 +320,9 @@ _ROUTES: tuple = (
     ("POST", r"/jit/requests/(?P<r>[^/]+)/approve$", lambda m, d: f"Allow held tool call {_seg(m, 'r')}"),
     ("POST", r"/jit/requests/(?P<r>[^/]+)/deny$", lambda m, d: f"Deny held tool call {_seg(m, 'r')}"),
     ("POST", r"/hooks/(?P<h>[^/]+)/install$", lambda m, d: f"Install the Guard for {_label(m.group('h'))}"),
-    ("POST", r"/hooks/(?P<h>[^/]+)/uninstall$", lambda m, d: f"Remove the Guard for {_label(m.group('h'))}"),
+    ("POST", r"/hooks/(?P<h>[^/]+)/uninstall$", lambda m, d: f"Remove the Guard plugin for {_label(m.group('h'))}"),
     ("POST", r"/hooks/install$", lambda m, d: "Install the Guard for OpenClaw"),
-    ("POST", r"/hooks/uninstall$", lambda m, d: "Remove the Guard for OpenClaw"),
+    ("POST", r"/hooks/uninstall$", lambda m, d: "Remove the Guard plugin for OpenClaw"),
 )
 
 
@@ -407,14 +421,38 @@ def get(conf_id: str) -> Optional[Confirmation]:
 def view(conf: Confirmation) -> dict:
     status = "pending" if conf.status in ("applying", "applying_denial") else conf.status
     out = {"id": conf.id, "status": status, "method": conf.method, "summary": conf.summary}
+    if conf.code_where:
+        out["code_where"] = conf.code_where
     if status == "confirmed":
         out["result"] = conf.result
         out["confirmed_by"] = conf.how
     return out
 
 
+def display_text(conf: Confirmation) -> str:
+    """The text shown on this computer: when more than one confirmation is
+    waiting, it says which one this is ("1 of 2: ...")."""
+    waiting = sorted((c for c in list(_store.values()) if c.status == "pending"), key=lambda c: (c.created, c.id))
+    ids = [c.id for c in waiting]
+    if len(ids) < 2 or conf.id not in ids:
+        return conf.summary
+    return f"{ids.index(conf.id) + 1} of {len(ids)}: {conf.summary}"
+
+
 def create(request: Any, body: bytes, summary: str, *, now: Optional[float] = None) -> Confirmation:
     return _create(request, body, summary, now=now)[0]
+
+
+def _notify_carries_code() -> bool:
+    """A system notification can show the code (macOS)."""
+    return sys.platform == "darwin" and os.path.exists(OSASCRIPT)
+
+
+def has_person_channel() -> bool:
+    """A confirmation reaches the person through something a program on
+    this computer cannot simply read: the desktop shell (Touch ID, the alert,
+    or its own dialog) or a macOS notification. A terminal is not one."""
+    return _shell is not None or _code_display is not None or _notify_carries_code()
 
 
 def _create(request: Any, body: bytes, summary: str, *, now: Optional[float] = None) -> tuple:
@@ -433,7 +471,7 @@ def _create(request: Any, body: bytes, summary: str, *, now: Optional[float] = N
         if len(pending) >= MAX_PENDING or sum(1 for c in pending if c.route == route) >= MAX_PENDING_PER_ROUTE:
             raise HTTPException(status_code=429, detail="Too many confirmations are waiting. Answer or let them expire.")
         conf = Confirmation(
-            id=secrets.token_urlsafe(18), route=route, summary=summary[:200], key=key,
+            id=secrets.token_urlsafe(18), route=route, summary=summary[:SUMMARY_MAX], key=key,
             method=METHOD_SHELL if _shell is not None else METHOD_CODE,
             created=now, expires=now + TTL_SECONDS,
             scope={k: (list(scope[k]) if k == "headers" else scope[k]) for k in _COPY_SCOPE if k in scope},
@@ -447,11 +485,13 @@ def _create(request: Any, body: bytes, summary: str, *, now: Optional[float] = N
             conf.loop = None
         code = None
         if conf.method == METHOD_CODE:
+            conf.code_where = ("window" if _code_display is not None
+                               else "notification" if _notify_carries_code() else "terminal")
             code = f"{secrets.randbelow(10 ** 6):06d}"
             conf.code_digest = _digest(conf.id, code)
         _store[conf.id] = conf
     if code is not None:
-        show_code(code, conf.summary)
+        show_code(code, display_text(conf))
     else:
         _shell_queue.put(conf.id)
     return conf, True
@@ -628,11 +668,11 @@ async def submit_code(conf_id: str, code: str) -> dict:
             raise HTTPException(status_code=404, detail="No such confirmation")
         if conf.method != METHOD_CODE or conf.code_digest is None:
             raise HTTPException(status_code=409, detail="This confirmation is answered on the computer")
+        ok_shape = isinstance(code, str) and bool(re.fullmatch(r"\d{6}", code))
         if conf.status != "pending":
             raise HTTPException(status_code=409, detail="Not confirmed" if conf.status != "confirmed"
                                 else "Already confirmed")
-        ok = isinstance(code, str) and bool(re.fullmatch(r"\d{6}", code)) and hmac.compare_digest(
-            conf.code_digest, _digest(conf.id, code))
+        ok = ok_shape and hmac.compare_digest(conf.code_digest, _digest(conf.id, code))
         left = None
         if not ok:
             conf.attempts += 1
@@ -640,14 +680,14 @@ async def submit_code(conf_id: str, code: str) -> dict:
             left = MAX_ATTEMPTS - conf.attempts
             if left <= 0:
                 conf.status = "denied"
-                conf.how = METHOD_CODE
+                conf.how = conf.method
                 _clear(conf)
             if _global_locked(now) and not _locked_out["value"]:
                 _locked_out["value"] = True
                 lockout_started = True
     if not ok:
         if left <= 0:
-            await _audit(conf, "confirmation_denied", method=METHOD_CODE)
+            await _audit(conf, "confirmation_denied", method=conf.method)
         if lockout_started:
             _announce_lockout()
             await _audit(conf, "confirmation_lockout", method=METHOD_CODE, reason=LOCKOUT_TEXT)
@@ -655,7 +695,7 @@ async def submit_code(conf_id: str, code: str) -> dict:
         if left <= 0:
             raise HTTPException(status_code=429, detail="Not confirmed: too many wrong codes")
         raise HTTPException(status_code=400, detail=f"Wrong code. {left} tries left.")
-    await apply(conf, METHOD_CODE)
+    await apply(conf, conf.method)
     return view(conf)
 
 
@@ -692,7 +732,7 @@ def _drain() -> None:
             continue
         remaining = max(0.0, conf.expires - time.monotonic())
         try:
-            ok, how = prompt(conf.summary, remaining)
+            ok, how = prompt(display_text(conf), remaining)
         except Exception:  # noqa: BLE001 - a failed prompt is a no
             logger.warning("Confirmation prompt failed", exc_info=True)
             ok, how = False, None
@@ -734,15 +774,17 @@ def _applescript_text(text: str) -> str:
 
 
 def show_code(code: str, summary: str) -> None:
-    """Show the code on this computer: the terminal that started the app (a
-    terminal only, never a redirected file) and, on macOS, a notification.
-    The code is never passed to the logger."""
-    try:
-        if sys.stdout is not None and sys.stdout.isatty():
-            print(f"\n  SecureVector confirmation code: {code}\n  For: {summary}\n", flush=True)
-    except Exception:  # noqa: BLE001
-        pass
+    """Show the code on this computer: the desktop shell's dialog in the
+    app window, else a macOS notification, else (a headless install) the
+    terminal that started the app, only when that is a terminal. Never the
+    logger."""
     display = _code_display
+    if display is None and not _notify_carries_code():
+        try:
+            if sys.stdout is not None and sys.stdout.isatty():
+                print(f"\n  SecureVector confirmation code: {code}\n  For: {summary}\n", flush=True)
+        except Exception:  # noqa: BLE001
+            pass
     if display is not None:
         threading.Thread(target=_display_code, args=(display, code, summary), daemon=True).start()
     else:
@@ -756,21 +798,22 @@ def code_text(code: str, summary: str) -> str:
 def _display_code(display: Callable[[str, str], None], code: str, summary: str) -> None:
     try:
         display(code, summary)
-    except Exception:  # noqa: BLE001 - the terminal copy still stands; never log the code
+    except Exception:  # noqa: BLE001 - never log the code
         logger.debug("Showing the confirmation code failed")
 
 
 def _notify(code: str, summary: str) -> None:
     try:
-        if sys.platform == "darwin" and shutil.which("osascript"):
+        notify_send = next((p for p in NOTIFY_SEND_PATHS if os.path.exists(p)), None)
+        if sys.platform == "darwin" and os.path.exists(OSASCRIPT):
             # The script goes in on stdin so the code is not in the argument list.
             script = (f'display notification "{_applescript_text(summary)}" '
                       f'with title "SecureVector code {code}"')
-            subprocess.run(["osascript", "-"], input=script.encode(), timeout=10,
+            subprocess.run([OSASCRIPT, "-"], input=script.encode(), timeout=10,
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
-        elif sys.platform.startswith("linux") and shutil.which("notify-send"):
+        elif sys.platform.startswith("linux") and notify_send:
             # Arguments are readable by other processes: no code here.
-            subprocess.run(["notify-send", "SecureVector needs a confirmation code",
+            subprocess.run([notify_send, "SecureVector needs a confirmation code",
                             "Enter the code printed in the terminal that started SecureVector."],
                            timeout=10, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
     except Exception:  # noqa: BLE001 - the terminal copy still stands

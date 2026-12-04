@@ -83,6 +83,10 @@ def _isolated_home(tmp_path_factory, monkeypatch):
         for attr, rel in _home_constants(mod):
             monkeypatch.setattr(mod, attr, home / rel)
     yield home
+    # A server started in a test locks its (per-test) data folder; drop it.
+    lock = sys.modules.get("securevector.app.utils.instance_lock")
+    if lock is not None:
+        lock.release_all()
 
 
 @pytest.fixture

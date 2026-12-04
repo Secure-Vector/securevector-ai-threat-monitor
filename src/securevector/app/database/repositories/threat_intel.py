@@ -16,6 +16,7 @@ from datetime import datetime, timedelta
 from typing import Any, List, Optional
 
 from securevector.app.database.connection import DatabaseConnection
+from securevector.app.database.repositories.feedback_marks import drop_orphans, mark_from_disposition
 from securevector.app.utils.log_text import log_safe
 
 logger = logging.getLogger(__name__)
@@ -620,6 +621,7 @@ class ThreatIntelRepository:
         deleted = cursor.rowcount
         if deleted > 0:
             logger.info(f"Purged {deleted} threat intel records older than {days} days")
+            await drop_orphans(self.db, "detection")
 
         return deleted
 
@@ -647,6 +649,7 @@ class ThreatIntelRepository:
         deleted = cursor.rowcount > 0
         if deleted:
             logger.info(f"Deleted threat intel record: {log_safe(record_id)}")
+            await drop_orphans(self.db, "detection")
         return deleted
 
     async def delete_all(self) -> int:
@@ -662,6 +665,7 @@ class ThreatIntelRepository:
         if count > 0:
             await self.db.execute("DELETE FROM threat_intel_records")
             logger.info(f"Deleted all {count} threat intel records")
+        await drop_orphans(self.db, "detection")
 
         return count
 
@@ -686,9 +690,10 @@ class ThreatIntelRepository:
         deleted = cursor.rowcount
         if deleted > 0:
             logger.info(f"Deleted {deleted} threat intel records")
+            await drop_orphans(self.db, "detection")
         return deleted
 
-    async def set_disposition(self, record_id: str, disposition: Optional[str]) -> bool:
+    async def set_disposition(self, record_id: str, disposition: Optional[str], *, sync_mark: bool = True) -> bool:
         """Set or clear an analyst disposition on a record.
 
         Stored inside the existing `metadata` JSON column (no migration):
@@ -721,6 +726,9 @@ class ThreatIntelRepository:
             "UPDATE threat_intel_records SET metadata = ? WHERE id = ?",
             (json.dumps(meta) if meta else None, record_id),
         )
+        if sync_mark:
+            # A false positive is the "Wrong" mark on the same detection.
+            await mark_from_disposition(self.db, record_id, disposition)
         logger.info(
             f"Threat intel record {log_safe(record_id)} disposition "
             f"{'set to ' + log_safe(disposition) if disposition else 'cleared'}"

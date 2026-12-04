@@ -1,0 +1,74 @@
+"""
+An async lock that several event loops can share.
+
+The evaluate route runs each tool-call evaluation on a worker thread with
+its own event loop (routes/egress.py), while the app's other routes run on
+the main loop. Both reach the same database connection and repositories.
+``asyncio.Lock`` binds itself to the first loop that waits on it and raises
+when a coroutine on another loop waits later, so shared locks use this one.
+
+Waiters on one loop queue on that loop's own ``asyncio.Lock`` (no polling,
+first come first served); only the first of them polls the shared
+``threading.Lock``, with short sleeps. Thousands of waiters therefore cost
+nothing while they wait (a polling waiter each would starve the
+interpreter).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import threading
+
+
+class LoopSafeLock:
+    """``async with`` lock usable from any event loop on any thread. Not
+    reentrant, like ``asyncio.Lock``. A waiter that is cancelled holds
+    nothing."""
+
+    __slots__ = ("_lock", "_guard", "_per_loop", "_held_by")
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._guard = threading.Lock()
+        self._per_loop: dict = {}
+        self._held_by = None
+
+    def _loop_lock(self, loop) -> asyncio.Lock:
+        with self._guard:
+            lock = self._per_loop.get(loop)
+            if lock is None:
+                if len(self._per_loop) > 64:
+                    # Loops that are gone: keep the ones in use.
+                    self._per_loop = {lp: lk for lp, lk in self._per_loop.items()
+                                      if lk.locked() and not lp.is_closed()}
+                lock = self._per_loop[loop] = asyncio.Lock()
+            return lock
+
+    async def acquire(self) -> bool:
+        local = self._loop_lock(asyncio.get_running_loop())
+        await local.acquire()
+        try:
+            delay = 0.0005
+            while not self._lock.acquire(blocking=False):
+                await asyncio.sleep(delay)
+                delay = min(delay * 2, 0.01)
+        except BaseException:
+            local.release()
+            raise
+        self._held_by = local
+        return True
+
+    def release(self) -> None:
+        local, self._held_by = self._held_by, None
+        self._lock.release()
+        if local is not None:
+            local.release()
+
+    def locked(self) -> bool:
+        return self._lock.locked()
+
+    async def __aenter__(self) -> None:
+        await self.acquire()
+
+    async def __aexit__(self, *exc) -> None:
+        self.release()

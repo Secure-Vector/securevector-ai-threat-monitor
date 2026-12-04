@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import hashlib
 import re
 import sqlite3
@@ -10,6 +9,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
 from securevector.app.database.connection import DatabaseConnection
+from securevector.app.utils.loop_safe import LoopSafeLock
 
 RUNNING = ("starting", "working", "blocked", "idle")
 
@@ -211,7 +211,7 @@ class TerminalStore:
         # TerminalStore is constructed from sync code before an event loop
         # exists. Asyncio's cooperative single-thread model makes the
         # check + assign in add_event race-free without a sync primitive.
-        self._lock: Optional[asyncio.Lock] = None
+        self._lock: Optional[LoopSafeLock] = None
 
     # -- tasks -------------------------------------------------------------
 
@@ -669,7 +669,7 @@ class TerminalStore:
         self, task_id: str, *, kind: str, origin: str, detail: Optional[str] = None
     ) -> int:
         if self._lock is None:
-            self._lock = asyncio.Lock()
+            self._lock = LoopSafeLock()
         async with self._lock:
             async with self.db.transaction() as conn:
                 cur = await conn.execute(

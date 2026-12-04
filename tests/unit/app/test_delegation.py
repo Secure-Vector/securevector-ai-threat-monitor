@@ -180,8 +180,41 @@ async def _exit_done(world, *task_ids, timeout=30.0):
     for task_id in task_ids:
         event = world.exits.setdefault(task_id, asyncio.Event())
         await asyncio.wait_for(event.wait(), timeout)
-    while world.pending:
-        await asyncio.wait_for(asyncio.gather(*list(world.pending), return_exceptions=True), timeout)
+    # Only unfinished notices are awaited: a finished one may still be
+    # listed (its done callback has not run), and awaiting a done gather
+    # never yields, so the loop would spin (see the test below).
+    while True:
+        world.pending.difference_update([f for f in list(world.pending) if f.done()])
+        live = list(world.pending)
+        if not live:
+            return
+        await asyncio.wait_for(asyncio.gather(*live, return_exceptions=True), timeout)
+
+
+def test_exit_done_returns_when_a_finished_notice_is_still_listed():
+    # A notice that finished but whose done callback (which unlists it) has
+    # not run yet: awaiting an already-done gather never yields, so a loop
+    # on `while world.pending` spun without letting the callback run, made
+    # and cancelled a timeout timer each turn, and grew the test process to
+    # tens of GB until the OS killed it (a full run under load).
+    import threading
+
+    done = threading.Event()
+
+    def run():
+        async def go():
+            pending: set = set()
+            fut = asyncio.get_running_loop().create_future()
+            pending.add(fut)
+            fut.add_done_callback(pending.discard)
+            fut.set_result(None)          # its discard is queued, not run
+            await _exit_done(SimpleNamespace(exits={}, pending=pending), timeout=1.0)
+            done.set()
+
+        asyncio.run(go())
+
+    threading.Thread(target=run, daemon=True).start()
+    assert done.wait(3.0), "_exit_done spun on a finished notice"
 
 
 def _hdrs(world, task_id=None):

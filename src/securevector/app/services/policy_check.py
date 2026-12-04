@@ -545,6 +545,29 @@ async def decide(db, tool_name: str, tool_input: dict, *, harness: Optional[str]
         elif not explicit:
             tool_decision = _strictest(tool_decision, _essential_decision(tool_name, candidates))
 
+    # Default protection: the action rules, decided as the Guard's evaluate
+    # path decides them. A stop is a deny; a hold needs approval for a
+    # verified session (the Guard files the request when the call is made)
+    # and is a deny otherwise, since nobody can approve it. An unspent
+    # "Allow once" for exactly this call lifts the hold; nothing is written.
+    from securevector.app.server.routes.egress import _action_protection_on, _machine_home, _recent_downloads
+    from securevector.app.services import action_rules
+
+    lifted = None
+    if await _action_protection_on(db):
+        ad = action_rules.decide(tool_name, tool_input or {}, cwd=cwd, home=_machine_home(), runtime_kind=harness,
+                                 recent_downloads=_recent_downloads(harness_session_id))
+        if ad is not None:
+            from securevector.app.services import response_rungs as _rr
+
+            if ad.effect == "stop" or not (verified and harness_session_id):
+                return _strictest(tool_decision, DENY), version
+            if await _rr.take_once(db, harness_session_id, harness, tool_name, tool_input or {},
+                                   verified=verified, fired={ad.rule_id}, spend=False):
+                lifted = ad.rule_id
+            else:
+                return _strictest(tool_decision, NEEDS_APPROVAL), version
+
     if tool_name.startswith("mcp__") and not mcp_endpoint and tool_decision != DENY:
         mcp_endpoint = await asyncio.to_thread(_resolve_mcp_endpoint, harness, cwd, tool_name)
     ctx = EgressContext(runtime_kind=harness, session_id=harness_session_id, local_app_port=app_port,
@@ -558,6 +581,10 @@ async def decide(db, tool_name: str, tool_input: dict, *, harness: Optional[str]
     evaluation = evaluate_tool_call(tool_name, tool_input or {}, egress_policy, ctx,
                                     mcp_endpoint=endpoint, pack=_pack())
     egress_decision = DENY if evaluation.action == BLOCK else ALLOW
+    # A publish approved once is not blocked again by the outbound publish rule.
+    if (lifted == action_rules.R_PUBLISH and egress_decision == DENY and evaluation.verdicts
+            and all(v.rule_id == "sv.egress.package_publish" for v in evaluation.verdicts if v.action == BLOCK)):
+        egress_decision = ALLOW
     # Response rung 3, active mode: the same step-up check the Guard's
     # egress path runs, without filing a request (a check is a question).
     # Named call-time rules: the Guard's egress-path check, nothing written.
@@ -721,7 +748,8 @@ async def consume_for_call(db, tool_name: str, tool_input: Any, *, task_id: Opti
     ring = ring or KEYRING
     now = time.time() if now is None else now
     try:
-        action = canonical_action(tool_name, tool_input)
+        # Off the event loop: the canonical form grows with the input.
+        action = await asyncio.to_thread(canonical_action, tool_name, tool_input)
     except UnsupportedAction:
         return None
     repo = PolicyDecisionsRepository(db)

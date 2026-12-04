@@ -1273,6 +1273,18 @@ class TerminalManager:
 
         future.add_done_callback(_log_if_failed)
 
+    async def _forget_agent_caller(self, task_id: str) -> None:
+        """The task's session is no longer an agent the caller check counts
+        (services/agent_callers.py)."""
+        try:
+            from securevector.app.services import agent_callers
+
+            row = await self.store.get_task(task_id)
+            if row and row.get("session_id"):
+                agent_callers.forget(row.get("session_id"))
+        except Exception:  # noqa: BLE001 - an exit is never held up by this
+            logger.debug("agent caller forget skipped for task %s", task_id, exc_info=True)
+
     async def _on_exit(self, task_id: str, code: Optional[int]) -> None:
         self._running.discard(task_id)
         self._wt_claims.pop(task_id, None)
@@ -1342,6 +1354,7 @@ class TerminalManager:
             delegation.forget_task(task_id)
         except Exception:
             logger.debug("delegation cleanup failed for %s", task_id, exc_info=True)
+        await self._forget_agent_caller(task_id)
         # Bound how many finished sessions the host keeps alive: each one
         # holds a ring buffer up to the host's ring capacity, so an
         # unbounded backlog of finished tasks is a slow memory leak. The

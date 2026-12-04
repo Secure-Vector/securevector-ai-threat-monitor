@@ -80,7 +80,14 @@ const ThreatsPage = {
                a raw envelope reads as intentional, not broken. */
             /* Cap the Content column so Time + Action never get pushed off
                the right edge: the full text lives in the tooltip + details. */
-            .tm-preview { display:inline-flex; align-items:center; gap:7px; max-width:340px; }
+            .tm-preview { display:inline-flex; align-items:center; gap:7px; max-width:180px; }
+            /* Type and Time wrap and Client truncates, so "Was this right?"
+               stays on screen at 1440 and 1280 px without sideways scroll. */
+            .data-table td.tm-wrap-cell { white-space:normal; }
+            .data-table td.tm-wrap-cell .type-badge { white-space:nowrap; display:inline-block; margin-bottom:2px; }
+            .data-table td.tm-time-cell { white-space:normal; min-width:80px; }
+            .data-table td.tm-client-cell .client-badge { display:inline-block; max-width:104px; overflow:hidden;
+                text-overflow:ellipsis; white-space:nowrap; vertical-align:middle; }
             .tm-preview code { min-width:0; }
             .tm-payload-tag { font:700 9px 'Avenir Next',Avenir,system-ui,sans-serif; letter-spacing:.6px;
                 text-transform:uppercase; color:var(--text-muted,#7d8590);
@@ -653,6 +660,8 @@ const ThreatsPage = {
 
         try {
             [this.data, this.cleared] = await Promise.all([API.getThreats(this.filters), API.getGuardianCleared(7)]);
+            this._marks = window.FeedbackMark ? await FeedbackMark.loadMarks('detection',
+                (this.data.items || this.data.threats || []).map(t => t.id)) : {};
             this.renderContent(content);
         } catch (error) {
             this.renderError(content, error);
@@ -726,7 +735,7 @@ const ThreatsPage = {
                     wrap.appendChild(code);
                     return wrap;
                 }},
-                { key: 'threat_type', label: 'Type', sortable: true, render: (_, threat) => {
+                { key: 'threat_type', label: 'Type', sortable: true, className: 'tm-wrap-cell', render: (_, threat) => {
                     const wrap = document.createDocumentFragment();
                     const threatType = threat.threat_type || 'No Threat Detected';
                     const isOutput = threatType.startsWith('output_');
@@ -754,6 +763,8 @@ const ThreatsPage = {
                         fp.title = 'An analyst dismissed this as a false positive. The record is kept for audit.';
                         wrap.appendChild(fp);
                     }
+                    const toolOut = self._toolOutputLabel(threat);
+                    if (toolOut) wrap.appendChild(toolOut);
                     return wrap;
                 }},
                 { key: 'detected_by', label: 'Detected by', sortable: false, render: (_, threat) => {
@@ -787,7 +798,7 @@ const ThreatsPage = {
                     }
                     return wrap;
                 }},
-                { key: 'user_agent', label: 'Client', sortable: true, render: (_, threat) => {
+                { key: 'user_agent', label: 'Client', sortable: true, className: 'tm-client-cell', render: (_, threat) => {
                     const name = self.parseUserAgent(threat.user_agent);
                     if (name) {
                         const b = document.createElement('span'); b.className = 'client-badge';
@@ -795,7 +806,7 @@ const ThreatsPage = {
                     }
                     return '-';
                 }},
-                { key: 'first_seen', label: 'Time', sortable: true, defaultDir: 'desc', render: (_, threat) =>
+                { key: 'first_seen', label: 'Time', sortable: true, defaultDir: 'desc', className: 'tm-time-cell', render: (_, threat) =>
                     self.formatDate(threat.first_seen || threat.created_at)
                 },
                 { key: 'action_taken', label: 'Action', render: (_, threat) => {
@@ -805,6 +816,14 @@ const ThreatsPage = {
                     ab.textContent = action.charAt(0).toUpperCase() + action.slice(1);
                     if (self._ACTION_HELP[action]) ab.title = self._ACTION_HELP[action];
                     return ab;
+                }},
+                { key: 'feedback', label: 'Was this right?', sortable: false, render: (_, threat) => {
+                    if (!window.FeedbackMark) return '';
+                    const el = document.createElement('span');
+                    el.innerHTML = FeedbackMark.html('detection', threat.id, (self._marks || {})[threat.id]);
+                    // "Wrong" is the false-positive flag: reload so the chip follows.
+                    FeedbackMark.bind(el, () => self.loadData());
+                    return el;
                 }},
             ],
             data: threats,
@@ -935,6 +954,17 @@ const ThreatsPage = {
     // Plain-language phrase per threat type — used for the drawer's verdict
     // sentence AND as hover help on the table's Type badges, so both surfaces
     // explain a row in the same words.
+    // Neutral label for a detection in text a tool returned (log only).
+    _toolOutputLabel(threat) {
+        if (!(threat && threat.metadata && threat.metadata.tool_output === true)) return null;
+        const lbl = document.createElement('span');
+        lbl.className = 'type-badge';
+        lbl.style.cssText = 'margin-left:6px;opacity:.7;';
+        lbl.textContent = 'Tool output';
+        lbl.title = 'Found in text a tool returned. Logged only.';
+        return lbl;
+    },
+
     _TYPE_PHRASE: {
         prompt_injection: 'what looks like a prompt-injection attempt',
         jailbreak: 'what looks like a jailbreak attempt',
@@ -1414,23 +1444,13 @@ const ThreatsPage = {
             dispRow.className = 'threat-detail-section';
             dispRow.style.cssText = 'display:flex;align-items:center;gap:10px;';
 
-            const dispBtn = document.createElement('button');
-            dispBtn.className = 'btn btn-sm btn-secondary';
-            dispBtn.textContent = dismissed ? 'Restore threat' : 'Dismiss as false positive';
-            dispBtn.onclick = async () => {
-                dispBtn.disabled = true;
-                try {
-                    await API.setThreatDisposition(threat.id, dismissed ? null : 'false_positive');
-                    if (window.Toast) Toast.success(dismissed
-                        ? 'Threat restored'
-                        : 'Dismissed as false positive. The record stays in the ledger.');
-                    SideDrawer.close();
-                    await this.loadData();
-                } catch (e) {
-                    dispBtn.disabled = false;
-                    if (window.Toast) Toast.error('Failed to update disposition: ' + e.message);
-                }
-            };
+            // The same Right / Wrong control as the row: "Wrong" is the
+            // false-positive flag, and clicking it again restores the threat.
+            const dispBtn = document.createElement('span');
+            if (window.FeedbackMark) {
+                dispBtn.innerHTML = FeedbackMark.html('detection', threat.id, dismissed ? 'wrong' : (this._marks || {})[threat.id]);
+                FeedbackMark.bind(dispBtn, () => { SideDrawer.close(); this.loadData(); });
+            }
             dispRow.appendChild(dispBtn);
 
             const dispHint = document.createElement('span');

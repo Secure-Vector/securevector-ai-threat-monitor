@@ -14,6 +14,8 @@ import os
 from typing import Optional
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request
+
+from securevector.app.server.routes._person import person_token
 from pydantic import BaseModel, ConfigDict, Field
 
 from securevector.app.services import config_trust
@@ -154,7 +156,7 @@ async def trust_pin_batch(body: PinBatch, request: Request, x_sv_ui_token: Optio
     return {"approved": len(done), "items": done}
 
 
-@router.post("/probe", dependencies=[Depends(require_write)])
+@router.post("/probe", dependencies=[Depends(require_write), Depends(person_token)])
 async def trust_probe(body: ProbeRequest, request: Request):
     """Turn the read-only tools/list probe on or off for one HTTP server, and
     run it once when on. Stdio servers are refused: they are never started."""

@@ -56,6 +56,9 @@ def _fresh(monkeypatch, tmp_path):
     cf.detach_shell()
     shown = []
     monkeypatch.setattr(cf, "_notify", lambda code, summary: shown.append((code, summary)))
+    # These tests use the notification code channel (macOS web-only); the
+    # page-reference fallback is covered in test_confirmation_channels.py.
+    monkeypatch.setattr(cf, "_notify_carries_code", lambda: True)
     monkeypatch.setattr(cf.secrets, "randbelow", lambda n: CODE)
     yield shown
     cf.detach_shell()
@@ -157,7 +160,7 @@ def test_jit_approve_answers_202_and_applies_only_after_the_code(tmp_path, monke
         assert r.status_code == 202, r.text
         body = r.json()
         assert body["method"] == "code" and body["expires_in"] == 120
-        assert body["summary"] == "Allow Claude Code to run: Bash"
+        assert body["summary"] == f"Request {jit_routes.request_ref(req['id'])}. Allow Claude Code to run: Bash"
         assert _fresh and _fresh[0][1] == body["summary"]
         cid = body["confirmation_id"]
         assert _status(db, req["id"]) == "pending" and not _rows(db, "decision.allow")
@@ -342,11 +345,11 @@ def test_web_mode_code_never_reaches_a_log_file(tmp_path, monkeypatch):
 def test_macos_notification_keeps_the_code_off_the_argument_list(monkeypatch):
     calls = []
     monkeypatch.setattr(cf.sys, "platform", "darwin")
-    monkeypatch.setattr(cf.shutil, "which", lambda name: "/usr/bin/" + name)
+    monkeypatch.setattr(cf.os.path, "exists", lambda p: p.startswith("/usr/bin/"))
     monkeypatch.setattr(cf.subprocess, "run", lambda argv, **kw: calls.append((argv, kw)))
     _ORIG_NOTIFY("654321", 'Say "hi"')
     argv, kw = calls[0]
-    assert argv == ["osascript", "-"] and "654321" not in " ".join(argv)
+    assert argv == ["/usr/bin/osascript", "-"] and "654321" not in " ".join(argv)
     assert b"654321" in kw["input"] and b'\\"hi\\"' in kw["input"]
 
 
@@ -537,7 +540,7 @@ def test_flag_off_is_ignored_outside_pytest(monkeypatch, caplog):
 def test_linux_notification_never_carries_the_code(monkeypatch):
     calls = []
     monkeypatch.setattr(cf.sys, "platform", "linux")
-    monkeypatch.setattr(cf.shutil, "which", lambda name: "/usr/bin/" + name)
+    monkeypatch.setattr(cf.os.path, "exists", lambda p: p.startswith("/usr/bin/"))
     monkeypatch.setattr(cf.subprocess, "run", lambda argv, **kw: calls.append((argv, kw)))
     _ORIG_NOTIFY("654321", "Change settings")
     assert calls and all("654321" not in " ".join(argv) and "input" not in kw for argv, kw in calls)

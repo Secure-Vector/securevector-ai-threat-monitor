@@ -22,6 +22,20 @@ from securevector.integrations.openclaw_llm_proxy import (
 )
 
 
+@pytest.fixture(autouse=True)
+def _isolated_home(tmp_path, monkeypatch):
+    """No test may reach a real database or config, on any platform."""
+    for var in ("HOME", "USERPROFILE", "LOCALAPPDATA", "APPDATA", "XDG_DATA_HOME", "XDG_CONFIG_HOME"):
+        monkeypatch.setenv(var, str(tmp_path / "home"))
+
+
+@pytest.fixture(autouse=True)
+def _no_cost_database(monkeypatch):
+    """Cost recording is fire-and-forget; in these tests it must not open the
+    app database, whose worker thread can outlive the test's event loop."""
+    monkeypatch.setattr(LLMProxy, "_get_cost_recorder", AsyncMock(return_value=None))
+
+
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
@@ -70,6 +84,7 @@ PROVIDER_REQUEST_CONFIGS = {
     "deepseek":   {"body_fn": _make_chat_body,      "path": "/v1/chat/completions"},
     "together":   {"body_fn": _make_chat_body,      "path": "/v1/chat/completions"},
     "cohere":     {"body_fn": _make_cohere_body,    "path": "/v1/chat"},
+    "ollama":     {"body_fn": _make_chat_body,      "path": "/v1/chat/completions"},
     # Anthropic (no /v1 prefix)
     "anthropic":  {"body_fn": _make_anthropic_body,  "path": "/v1/messages"},
     # Gemini (/v1beta prefix)

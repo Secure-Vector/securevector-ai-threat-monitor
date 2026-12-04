@@ -58,7 +58,7 @@ const GuideOpenCodePage = {
         root.appendChild(h2('What the plugin does'));
         root.appendChild(p('Five hooks register against OpenCode plugin events (names verified against the exported Hooks interface in @opencode-ai/plugin 1.18.23). The enforcement and scanning logic is the same engine every other SecureVector Guard plugin uses.'));
         root.appendChild(table(['Hook', 'Mode', 'Description'], [
-            ['tool.execute.before', 'blocking; 100&nbsp;ms fail-open', 'Enforces cloud-synced and local tool-permission rules plus the egress policy, on every built-in and MCP tool call. A denial throws, which is OpenCode\'s documented block mechanism; the branded reason reaches the model and a TUI toast.'],
+            ['tool.execute.before', 'blocking; fails open after a short timeout', 'Enforces cloud-synced and local tool-permission rules plus the egress policy, on every built-in and MCP tool call. A denial throws, which is OpenCode\'s documented block mechanism; the branded reason reaches the model and a TUI toast.'],
             ['tool.execute.after', 'fire-and-forget', 'Writes the call to the SHA-256 hash-chained audit log tagged runtime_kind=opencode. Scans tool responses (webfetch, websearch, read, every MCP tool, and marker-gated bash output) via /analyze for injection, credential and PII leaks (direction=incoming).'],
             ['chat.message', 'fire-and-forget', 'Forwards every prompt to /analyze for jailbreak / injection detection (direction=outgoing). Secrets are redacted before the POST.'],
             ['permission.ask', 'blocking', 'Collapses OpenCode\'s own approval prompt for a call policy has already denied, so you are not asked to approve something that will be refused.'],

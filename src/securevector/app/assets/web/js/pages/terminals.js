@@ -471,14 +471,17 @@ ${this.CLI_BIN} stop &lt;id&gt;
     /** Opens the panel when asked for by the Settings page or a deep link. */
     _maybeOpenSettings() {
         let want = false;
+        let focus;
         try {
             if (sessionStorage.getItem('sv-sessions-settings') === '1') { sessionStorage.removeItem('sv-sessions-settings'); want = true; }
+            // "rungs": open at the Automatic actions mode control.
+            else if (sessionStorage.getItem('sv-sessions-settings') === 'rungs') { sessionStorage.removeItem('sv-sessions-settings'); want = true; focus = 'rungs'; }
         } catch (e) { /* storage unavailable */ }
         try {
             const loc = window.location || {};
             if (/(^|[?&])settings=1(&|$)/.test(String(loc.search || '').replace(/^\?/, '')) || /[?&]settings=1(&|$)/.test(String(loc.hash || ''))) want = true;
         } catch (e) { /* no location */ }
-        if (want) setTimeout(() => this.openSettings(), 0);
+        if (want) setTimeout(() => (focus ? this.openSettings(focus) : this.openSettings()), 0);
     },
 
     /** Remember the launch form: open or not, harness and typed fields. */
@@ -2032,6 +2035,11 @@ ${this.CLI_BIN} stop &lt;id&gt;
     },
 
     _approvalHtml(r, other) {
+        // A terminal session's request: an empty card the component fills
+        // with plain text (see _mountTerminalRequests).
+        if (window.TerminalRequest && TerminalRequest.isTerminal(r)) {
+            return `<div class="terminals-approval" data-id="${this._esc(r.id)}" data-terminal="1"></div>`;
+        }
         if (window.DelegationUI && DelegationUI.isDelegate(r)) {
             const pid = DelegationUI.parseRequest(r).taskId;
             return DelegationUI.inboxHtml(r, (this._tasks || []).find(t => t.id === pid) || null, this._whenHtml(this._approvalIso(r.requested_at)));
@@ -2048,6 +2056,7 @@ ${this.CLI_BIN} stop &lt;id&gt;
                 <div class="terminals-approval-tool"><span class="terminals-approval-label" title="${this._esc(label)}" aria-label="${this._esc(label)}">${this._esc(label)}</span>${this._whenHtml(this._approvalIso(r.requested_at))}</div>
                 ${host && r.function_name ? `<div class="terminals-approval-when">Rule <code>${this._esc(r.function_name)}</code> · approval applies to this session only</div>` : ''}
                 <div class="terminals-approval-why">${this._esc(r.justification || 'No justification given')}</div>
+                ${typeof API !== 'undefined' && API.jitRef ? `<div class="terminals-approval-when">Request ${this._esc(API.jitRef(r.id))}</div>` : ''}
                 ${other ? `<div class="terminals-approval-when">${this._esc(sid)}</div>` : ''}
                 <div class="terminals-approval-actions">
                   <button class="btn btn-sm btn-primary" data-act="approve" data-dur="15m">15 min</button>
@@ -6290,7 +6299,14 @@ ${this.CLI_BIN} stop &lt;id&gt;
             setCount('terminals-approvals-count', waiting.length);
             this._govHas.approvals = waiting.length > 0;
             this._renderGovHero();
+            if (window.TerminalRequest) {
+                aEl.querySelectorAll('.terminals-approval[data-terminal]').forEach(card => {
+                    const req = waiting.find(x => x.id === card.dataset.id);
+                    if (req) card.appendChild(TerminalRequest.build(req, { items: waiting }));
+                });
+            }
             aEl.querySelectorAll('button[data-act]').forEach(b => {
+                if (b.dataset.act === 'show-all') return;
                 b.onclick = async () => {
                     const card = b.closest('.terminals-approval');
                     const reqId = card.dataset.id;
@@ -6298,7 +6314,12 @@ ${this.CLI_BIN} stop &lt;id&gt;
                     const btns = Array.from(card.querySelectorAll('button'));
                     btns.forEach(x => { x.disabled = true; });
                     try {
-                        if (act === 'approve') await API.approveJitRequest(reqId, b.dataset.dur || '15m');
+                        if (act === 'deny-all') {
+                            const one = waiting.find(x => x.id === reqId);
+                            for (const id of (one && window.TerminalRequest ? TerminalRequest.sessionPendingIds(one, waiting) : [reqId])) {
+                                await API.denyJitRequest(id, 'Denied from Terminals');
+                            }
+                        } else if (act === 'approve') await API.approveJitRequest(reqId, b.dataset.dur || '15m');
                         else await API.denyJitRequest(reqId, 'Denied from Terminals');
                     } catch (e) {
                         btns.forEach(x => { x.disabled = false; });

@@ -32,7 +32,7 @@ const DetectionResponsePage = {
     LOOP: [
         { verb: 'Unusual activity', text: 'Each session is compared with your own recent sessions, and the ones that look unusual are listed for review.' },
         { verb: 'Config changes', text: 'Changes to agent config, MCP servers, hooks and rules wait for your approval before they count as trusted.' },
-        { verb: 'Automatic actions', text: 'Automatic actions start in test mode: they log what they would do before anything is enforced.' },
+        { verb: 'Automatic actions', text: 'Automatic actions start in test mode: they log what they would do. The credential rule holds home credentials from the start.' },
         { verb: 'Permission checks', text: 'Agents can ask whether a tool call is allowed before trying it, so a refusal costs nothing.' },
     ],
 
@@ -108,18 +108,24 @@ const DetectionResponsePage = {
 
     _respondTile(r) {
         // The response modes route may not exist yet on this install: that
-        // reads as test mode, never as a failure. `taken` counts real holds
+        // reads as Off, never as a failure. `taken` counts real holds
         // (On mode) and `would_have` counts what test mode would have held,
         // both over the last 7 days.
         const o = r && typeof r === 'object' ? r : {};
         const num = (v) => (Number.isFinite(v) ? v : 0);
-        const anyOn = Array.isArray(o.modes)
-            ? o.modes.some(m => m && String(m.mode).toLowerCase() === 'active')
-            : String(o.mode || o.global_mode || 'shadow').toLowerCase() !== 'shadow';
+        // A missing mode is Off: nothing is recorded until a mode is chosen.
+        const modes = Array.isArray(o.modes)
+            ? o.modes.map(m => String((m && m.mode) || 'off').toLowerCase())
+            : [String(o.mode || o.global_mode || 'off').toLowerCase()];
+        const anyOn = modes.includes('active');
+        const allOff = modes.every(m => m === 'off');
         const taken = num([o.steps_taken, o.taken, o.count].find(x => Number.isFinite(x)));
         const would = num(o.would_have);
         let shown; let cap;
-        if (anyOn) {
+        if (allOff && !taken && !would) {
+            shown = 0;
+            cap = 'off';
+        } else if (anyOn) {
             shown = taken;
             cap = taken > 0 ? `${this._esc(this._num(taken))} held` : `<span class="dr-rung is-active">on</span>`;
             if (would > 0) cap = `${taken > 0 ? `${this._esc(this._num(taken))} held` : 'none held'}, would have held ${this._esc(this._num(would))} (test mode)`;
@@ -414,23 +420,56 @@ const DetectionResponsePage = {
         return R && R.harnessLabel ? R.harnessLabel(id) : String(id || '');
     },
 
+    /** One-time line after an upgrade, while the credential rule's default is in force. */
+    _credNoticeHtml(rungs) {
+        if (!rungs || rungs.cred_notice !== true) return '';
+        return '<p class="dr-muted dr-cred-notice" role="status">Credential rule is now on for keys and credentials in your home folder. '
+            + '<a href="#" class="dr-link" data-dr-cred-change>Change</a> '
+            + '<button type="button" class="btn btn-sm" data-dr-cred-dismiss aria-label="Dismiss">Dismiss</button></p>';
+    },
+
+    _bindCredNotice(host) {
+        const change = host.querySelector('[data-dr-cred-change]');
+        if (change) change.onclick = (ev) => {
+            if (ev) ev.preventDefault();
+            try { sessionStorage.setItem('sv-sessions-settings', 'rungs'); } catch (e) { /* storage unavailable */ }
+            if (window.Sidebar && Sidebar.navigate) Sidebar.navigate('terminals');
+        };
+        const dismiss = host.querySelector('[data-dr-cred-dismiss]');
+        if (dismiss) dismiss.onclick = async (ev) => {
+            if (ev) ev.preventDefault();
+            try { await API.terminalsCredNoticeDismiss(); host.innerHTML = ''; } catch (e) { /* stays until it can be stored */ }
+        };
+    },
+
     /** The per agent tool switch, in the Automatic actions part of Details. */
     _stopHtml(rungs) {
         const modes = (rungs && Array.isArray(rungs.modes)) ? rungs.modes.filter(m => m && m.harness) : [];
         const head = '<h4 class="dr-stop-h">Automatic actions</h4>';
         if (!modes.length) {
-            return `${head}<p class="dr-muted">No agent sessions have run yet. Automatic actions start in test mode, where they are logged only.</p>`;
+            // The default in force comes from the server; Change opens where
+            // the mode is chosen (Off included), even before any agent is seen.
+            const def = rungs && rungs.rule_default
+                ? `<p class="dr-muted">${this._esc(rungs.rule_default)} <a href="#" class="dr-link" data-dr-cred-change>Change</a></p>` : '';
+            return `${head}<p class="dr-muted">No agent sessions have run yet. Automatic actions start in test mode, where they are logged only.</p>${def}`;
         }
         const rows = modes.map((m) => {
             const id = this._esc(m.harness);
             const on = !!m.stop_high;
-            const test = String(m.mode || 'shadow') !== 'active';
+            const mode = String(m.mode || 'off');
+            const test = mode === 'shadow';
             const note = on && test ? '<span class="rung-mode-progress">In test mode: records what it would stop, stops nothing.</span>' : '';
+            // Sequence-rule test events, app-launched and terminal sessions apart.
+            const ev = m.test_events || {};
+            const events = (ev.app || ev.terminal)
+                ? `<span class="rung-mode-progress">${this._esc(`Rule events in test mode: ${ev.app || 0} from app sessions, ${ev.terminal || 0} from terminal sessions`)}</span>` : '';
             return `<div class="rung-mode-row dr-stop-row" data-dr-stop-row="${id}">
-              <div class="rung-mode-head"><strong>${this._esc(this._toolLabel(m.harness))}</strong><span class="rung-mode-state">${test ? 'Test mode' : 'On'}</span></div>
+              <div class="rung-mode-head"><strong>${this._esc(this._toolLabel(m.harness))}</strong><span class="rung-mode-state">${mode === 'active' ? 'On' : (test ? 'Test mode' : 'Off')}</span></div>
               <label class="dr-stop-switch"><input type="checkbox" role="switch" data-dr-stop="${id}"${on ? ' checked' : ''} aria-describedby="dr-stop-cap-${id}"> High: stop the session and alert</label>
               <span class="rung-mode-progress" id="dr-stop-cap-${id}">Off by default. Turning it off needs your approval.</span>
               ${note}
+              ${m.rule_default ? `<span class="rung-mode-progress">${this._esc(m.rule_default)}</span>` : ''}
+              ${events}
               <span class="rung-mode-error" data-dr-stop-err="${id}" hidden></span>
             </div>`;
         }).join('');
@@ -972,6 +1011,7 @@ const DetectionResponsePage = {
         const focus = this.focusSession || _drInitialFocus || null;
         this.focusSession = null;
         container.innerHTML = `<div class="dr-wrap">
+            <div data-dr-cred-notice></div>
             <div data-dr-start id="dr-sec-start"></div>
             <div data-dr-spot id="dr-sec-why"></div>
             <div data-dr-tiles>${this._skeletonHtml()}</div>
@@ -1001,7 +1041,9 @@ const DetectionResponsePage = {
         const cfg = container.querySelector('[data-dr-config]');
         const spotEl = container.querySelector('[data-dr-spot]');
         const stopEl = container.querySelector('[data-dr-stop-host]');
-        if (stopEl && API.terminalsStopSwitch) { stopEl.innerHTML = this._stopHtml(rungs); this._bindStop(stopEl); }
+        if (stopEl && API.terminalsStopSwitch) { stopEl.innerHTML = this._stopHtml(rungs); this._bindStop(stopEl); this._bindCredNotice(stopEl); }
+        const noticeEl = container.querySelector('[data-dr-cred-notice]');
+        if (noticeEl && API.terminalsCredNoticeDismiss) { noticeEl.innerHTML = this._credNoticeHtml(rungs); this._bindCredNotice(noticeEl); }
         if (!data) {
             tiles.innerHTML = this._tilesHtml(null, rungs);
             list.innerHTML = '<p class="dr-muted">Could not read sessions. Try again in a moment.</p>';

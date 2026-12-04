@@ -2206,6 +2206,8 @@ async def init_database_schema(db: DatabaseConnection) -> int:
     await ensure_egress_host_time_index(db)
     await ensure_cloud_approval_storage(db)
     await ensure_remote_access_column(db)
+    await ensure_action_protection_column(db)
+    await ensure_feedback_marks_table(db)
     await ensure_cache_cost_columns(db)
     await cleanup_old_policy_decisions(db)
     await cleanup_old_response_holds(db)
@@ -2334,6 +2336,11 @@ async def cleanup_old_event_records(db: DatabaseConnection) -> None:
                 )
         except Exception as e:  # noqa: BLE001 — one table failing must not stop the others
             logger.debug(f"Cleanup skipped for {table}: {e}")
+
+    # "Was this right?" marks go with the detections they were on.
+    from securevector.app.database.repositories.feedback_marks import drop_orphans
+
+    await drop_orphans(db, "detection")
 
 
 async def load_community_rules(db: DatabaseConnection) -> int:
@@ -3090,7 +3097,19 @@ async def ensure_config_trust_tables(db: DatabaseConnection) -> None:
     for stmt in CONFIG_TRUST_DDL:
         await conn.execute(stmt)
     await _ensure_mcp_pins_columns(conn)
+    await _ensure_mod_inventory_columns(conn)
     await conn.commit()
+
+
+async def _ensure_mod_inventory_columns(conn) -> None:
+    """exec_hash: content hash of a mod folder. unchecked: the last reported
+    reasons the content could not be checked in full. Idempotent via PRAGMA table_info."""
+    cur = await conn.execute("PRAGMA table_info(mod_inventory)")
+    existing = {row[1] for row in await cur.fetchall()}
+    if "exec_hash" not in existing:
+        await conn.execute("ALTER TABLE mod_inventory ADD COLUMN exec_hash TEXT")
+    if "unchecked" not in existing:
+        await conn.execute("ALTER TABLE mod_inventory ADD COLUMN unchecked TEXT")
 
 
 async def _ensure_mcp_pins_columns(conn) -> None:
@@ -3270,6 +3289,44 @@ async def ensure_response_rung_tables(db: DatabaseConnection) -> None:
     cursor = await conn.execute("PRAGMA table_info(session_rungs)")
     if "would_ask" not in [r[1] for r in await cursor.fetchall()]:
         await conn.execute("ALTER TABLE session_rungs ADD COLUMN would_ask INTEGER NOT NULL DEFAULT 0")
+    # When the scoring settings changed under a stored mode: the mode is
+    # kept and the page shows a note until a mode is chosen again.
+    cursor = await conn.execute("PRAGMA table_info(rung_modes)")
+    if "config_changed_at" not in [r[1] for r in await cursor.fetchall()]:
+        await conn.execute("ALTER TABLE rung_modes ADD COLUMN config_changed_at TEXT")
+    # When the person chose the mode (Off, Test or On). Unset means the row
+    # was created on first sight and the defaults apply (see call_rules).
+    # 6.2.0 rows: Off and On were always chosen (first sight stores Test);
+    # a stored Test counts as chosen when a mode switch audit row says so.
+    # One-time page notices (id, when raised, when dismissed).
+    await conn.execute(
+        "CREATE TABLE IF NOT EXISTS rung_notices (id TEXT PRIMARY KEY, created_at TEXT NOT NULL, dismissed_at TEXT)")
+    cursor = await conn.execute("PRAGMA table_info(rung_modes)")
+    if "chosen_at" not in [r[1] for r in await cursor.fetchall()]:
+        # An install that already has data is an upgrade: the page says once
+        # that the credential rule's default is now On for home credentials.
+        upgrade = False
+        for table in ("rung_modes", "tool_call_audit", "terminal_tasks"):
+            try:
+                cur = await conn.execute(f"SELECT 1 FROM {table} LIMIT 1")  # noqa: S608 - fixed names
+                upgrade = upgrade or (await cur.fetchone()) is not None
+            except Exception:  # noqa: BLE001 - a missing table holds no data
+                pass
+        if upgrade:
+            await conn.execute(
+                "INSERT OR IGNORE INTO rung_notices (id, created_at) VALUES ('cred_default', datetime('now'))")
+        await conn.execute("ALTER TABLE rung_modes ADD COLUMN chosen_at TEXT")
+        await conn.execute(
+            "UPDATE rung_modes SET chosen_at = COALESCE(activated_at, shadow_started_at) "
+            "WHERE mode IN ('off', 'active')")
+        try:
+            await conn.execute(
+                "UPDATE rung_modes SET chosen_at = shadow_started_at WHERE mode = 'shadow' AND EXISTS ("
+                "SELECT 1 FROM tool_call_audit a WHERE a.tool_id = 'sv.response_rung' "
+                "AND a.function_name = 'rung.mode' AND a.runtime_kind = rung_modes.harness "
+                "AND a.args_preview LIKE '%to=shadow%')")
+        except Exception:  # noqa: BLE001 - no audit table: a stored Test stays unchosen
+            logger.debug("rung_modes chosen_at backfill skipped", exc_info=True)
     await conn.commit()
     await ensure_rung_rule_source(db)
 
@@ -3569,6 +3626,15 @@ async def ensure_response_holds_table(db: DatabaseConnection) -> None:
         "harness TEXT NOT NULL DEFAULT '', mode TEXT NOT NULL DEFAULT 'shadow', rule TEXT NOT NULL DEFAULT '')"
     )
     await conn.execute("CREATE INDEX IF NOT EXISTS idx_response_holds_mode_ts ON response_holds (mode, ts)")
+    # outcome: NULL for a hold, "timed_out" when the call ran before the
+    # decision reached the agent, "unflagged" for a record that never blocks.
+    cursor = await conn.execute("PRAGMA table_info(response_holds)")
+    cols = [r[1] for r in await cursor.fetchall()]
+    if "outcome" not in cols:
+        await conn.execute("ALTER TABLE response_holds ADD COLUMN outcome TEXT")
+    # origin: "terminal" for a session the app did not launch, else NULL.
+    if "origin" not in cols:
+        await conn.execute("ALTER TABLE response_holds ADD COLUMN origin TEXT")
     await conn.commit()
 
 
@@ -3617,12 +3683,17 @@ async def ensure_session_rule_state_table(db: DatabaseConnection) -> None:
         "CREATE TABLE IF NOT EXISTS session_rule_state ("
         "session_id TEXT PRIMARY KEY, cred_read_at TEXT, outside_read_at TEXT, "
         "cleared_cred_at TEXT, cleared_outside_at TEXT, last_held_at TEXT, "
-        "fired_rules TEXT NOT NULL DEFAULT '', updated_at TEXT NOT NULL DEFAULT '')"
+        "fired_rules TEXT NOT NULL DEFAULT '', updated_at TEXT NOT NULL DEFAULT '', "
+        "cred_level TEXT, call_count INTEGER NOT NULL DEFAULT 0, cred_call INTEGER, outside_call INTEGER, "
+        "last_call_at TEXT)"
     )
     cursor = await conn.execute("PRAGMA table_info(session_rule_state)")
     cols = [r[1] for r in await cursor.fetchall()]
-    if "last_held_at" not in cols:
-        await conn.execute("ALTER TABLE session_rule_state ADD COLUMN last_held_at TEXT")
+    for name, decl in (("last_held_at", "TEXT"), ("cred_level", "TEXT"),
+                       ("call_count", "INTEGER NOT NULL DEFAULT 0"), ("cred_call", "INTEGER"),
+                       ("outside_call", "INTEGER"), ("last_call_at", "TEXT")):
+        if name not in cols:
+            await conn.execute(f"ALTER TABLE session_rule_state ADD COLUMN {name} {decl}")
     await conn.commit()
 
 
@@ -3760,8 +3831,10 @@ async def ensure_jit_call_fingerprint(db: DatabaseConnection) -> None:
     wanted = {
         # The bound call's redacted preview (shown to the approver) and the
         # hold kinds that filed the request (re-checked before it is spent).
+        # `origin` is "terminal" for a request from a session the app did
+        # not launch (its own pool and limits, "Allow once" only).
         "jit_access_requests": (("call_fingerprint", "TEXT"), ("call_preview", "TEXT"),
-                                ("held_by", "TEXT")),
+                                ("held_by", "TEXT"), ("origin", "TEXT")),
         # When a call-bound grant was spent by its call.
         "jit_access_grants": (("call_fingerprint", "TEXT"), ("used_at", "TIMESTAMP")),
     }
@@ -4055,6 +4128,18 @@ async def ensure_cloud_approval_storage(db: DatabaseConnection) -> None:
     await conn.commit()
 
 
+async def ensure_action_protection_column(db: DatabaseConnection) -> None:
+    """``app_settings.action_protection_enabled``: the default action rules
+    on agent tool calls (on by default). Idempotent."""
+    conn = await db.connect()
+    cur = await conn.execute("PRAGMA table_info(app_settings)")
+    cols = [r[1] for r in await cur.fetchall()]
+    if cols and "action_protection_enabled" not in cols:
+        await conn.execute(
+            "ALTER TABLE app_settings ADD COLUMN action_protection_enabled INTEGER NOT NULL DEFAULT 1")
+    await conn.commit()
+
+
 async def ensure_remote_access_column(db: DatabaseConnection) -> None:
     """``app_settings.remote_access``: the remote access mode state as JSON
     (off by default; the token only as a salted hash). Idempotent."""
@@ -4063,4 +4148,31 @@ async def ensure_remote_access_column(db: DatabaseConnection) -> None:
     cols = [r[1] for r in await cur.fetchall()]
     if cols and "remote_access" not in cols:
         await conn.execute("ALTER TABLE app_settings ADD COLUMN remote_access TEXT")
+    await conn.commit()
+
+
+async def ensure_feedback_marks_table(db: DatabaseConnection) -> None:
+    """``feedback_marks``: a person's "was this right?" mark on one detection
+    (threat_intel_records.id), block or hold (tool_call_audit.id), with the
+    rule id the row carries. One mark per item. Local only; never read by
+    enforcement. Idempotent."""
+    conn = await db.connect()
+    cur = await conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'feedback_marks'")
+    existed = await cur.fetchone() is not None
+    await conn.execute(
+        "CREATE TABLE IF NOT EXISTS feedback_marks ("
+        "item_kind TEXT NOT NULL CHECK (item_kind IN ('detection', 'block', 'hold')), "
+        "item_id TEXT NOT NULL, rule_id TEXT NOT NULL, "
+        "verdict TEXT NOT NULL CHECK (verdict IN ('right', 'wrong')), "
+        "created_at TEXT NOT NULL, updated_at TEXT NOT NULL, "
+        "PRIMARY KEY (item_kind, item_id))"
+    )
+    await conn.execute("CREATE INDEX IF NOT EXISTS idx_feedback_marks_rule ON feedback_marks (rule_id)")
+    if not existed:
+        from securevector.app.database.repositories.feedback_marks import backfill_false_positives
+
+        try:
+            await backfill_false_positives(conn)
+        except Exception as e:  # noqa: BLE001 - the marks start empty; never blocks startup
+            logger.warning("False-positive backfill skipped: %s", e)
     await conn.commit()

@@ -16,7 +16,8 @@ from __future__ import annotations
 import logging
 from typing import Optional
 
-from fastapi import APIRouter, Header, HTTPException, Query, Request
+from fastapi import APIRouter, Header, HTTPException, Query, Request, Depends
+from securevector.app.server.routes._person import person_confirmed
 from pydantic import BaseModel, Field
 
 from securevector.app.database.connection import get_database
@@ -208,7 +209,7 @@ def _map_sync_error(e: Exception) -> HTTPException:
     return HTTPException(status_code=status, detail=msg)
 
 
-@router.post("/rules/sync-from-cloud")
+@router.post("/rules/sync-from-cloud", dependencies=[Depends(person_confirmed)])
 async def sync_rules_from_cloud_endpoint(
     request: SyncFromCloudRequest | None = None,
 ) -> dict:

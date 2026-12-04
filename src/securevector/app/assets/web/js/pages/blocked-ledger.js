@@ -58,6 +58,7 @@ const BlockedLedgerPage = {
         if (body) body.innerHTML = '<div class="bl-empty">Loading…</div>';
         const data = await API.getBlockedLedger({ window_days: this._state.windowDays });
         this._state.data = data;
+        await this._loadMarks();
         this._renderBody(data);
     },
 
@@ -123,11 +124,22 @@ const BlockedLedgerPage = {
         (data.by_reason || []).forEach(r => reasons.appendChild(this._reasonCard(r, total)));
         body.appendChild(reasons);
 
+        // --- Recent blocks and holds, each with a "was this right?" mark ---
+        const recent = this._state.recent || [];
+        if (recent.length && window.FeedbackMark) {
+            body.appendChild(this._sectionTitle('Recent', 'Mark each one right or wrong.'));
+            const list = document.createElement('div');
+            list.className = 'bl-tools';
+            recent.forEach(it => list.appendChild(this._recentRow(it)));
+            FeedbackMark.bind(list, () => this._refreshCounts());
+            body.appendChild(list);
+        }
+
         // --- By tool ---
         body.appendChild(this._sectionTitle('Which tools', 'The tools whose calls were blocked, by hit count.'));
         const tools = document.createElement('div');
         tools.className = 'bl-tools';
-        (data.by_tool || []).forEach(t => tools.appendChild(this._toolRow(t)));
+        this._toolsOnly(data.by_tool).forEach(t => tools.appendChild(this._toolRow(t)));
         body.appendChild(tools);
 
         // --- Export ---
@@ -166,11 +178,36 @@ const BlockedLedgerPage = {
         App.loadPage('agent-runs');
     },
 
+    /** An action-rule stop or hold reads as its rule title and reason. */
+    _reasonText(r) {
+        if (!r.rule_title) return this._sequenceReasonText(r) || this._esc(r.reason);
+        const how = r.rule_effect === 'hold' ? 'Held' : 'Stopped';
+        return `<b>${this._esc(r.rule_title)}</b>: ${this._esc(r.rule_reason || '')}` +
+            ` <span class="bl-chip">${how}</span>`;
+    },
+
+    /** A sequence rule is audited as "<title>: <outcome>. <why>." Shown like
+     *  an action rule: bold title, the why, and the tag only for a recorded
+     *  outcome of held or stopped. Null when not a sequence rule. */
+    _sequenceReasonText(r) {
+        const id = window.FeedbackMark ? FeedbackMark.ruleForReason(r) : null;
+        const title = id ? this._seqTitle(id) : null;
+        if (!title) return null;
+        const rest = String(r.reason || '').slice(title.length + 1).trim();
+        const dot = rest.indexOf('. ');
+        const outcome = (dot >= 0 ? rest.slice(0, dot) : rest.replace(/\.$/, '')).trim().toLowerCase();
+        const why = dot >= 0 ? rest.slice(dot + 2).trim() : '';
+        const tag = outcome === 'held' ? 'Held' : outcome === 'stopped' ? 'Stopped' : null;
+        return `<b>${this._esc(title)}</b>: ${this._esc(why)}` + (tag ? ` <span class="bl-chip">${tag}</span>` : '');
+    },
+
     _reasonCard(r, total) {
+        const rule = window.FeedbackMark ? FeedbackMark.ruleForReason(r) : null;
         const card = document.createElement('div');
         card.className = 'bl-reason';
         const pct = total ? Math.round((r.count / total) * 100) : 0;
-        const tools = (r.tool_names || '').split(',').filter(Boolean);
+        // A sequence rule is not a tool: the card text already names it.
+        const tools = (r.tool_names || '').split(',').filter(t => t && !this._seqTitle(t));
         const toolChips = tools.slice(0, 6).map(t =>
             `<span class="bl-chip">${this._esc(String(t).split(':').pop())}</span>`).join('') +
             (tools.length > 6 ? `<span class="bl-chip more">+${tools.length - 6}</span>` : '');
@@ -179,7 +216,7 @@ const BlockedLedgerPage = {
         card.innerHTML =
             `<div class="bl-reason-top">` +
             `<div class="bl-reason-count">${this._BAN('#ef4444', 13)}<b>${Number(r.count).toLocaleString()}</b></div>` +
-            `<div class="bl-reason-text">${this._esc(r.reason)}${risk}</div>` +
+            `<div class="bl-reason-text">${this._reasonText(r)}${risk}</div>` +
             `</div>` +
             `<div class="bl-reason-bar"><span style="width:${pct}%"></span></div>` +
             `<div class="bl-reason-meta">` +
@@ -188,7 +225,9 @@ const BlockedLedgerPage = {
             `<span>${r.agents || 0} ${r.agents === 1 ? 'agent' : 'agents'}</span>` +
             `<span class="bl-reason-when">last hit ${this._rel(r.last_at)}</span>` +
             `</div>` +
-            (toolChips ? `<div class="bl-reason-chips">${toolChips}</div>` : '');
+            (toolChips ? `<div class="bl-reason-chips">${toolChips}</div>` : '') +
+            (rule ? `<div class="bl-fbm-count">${FeedbackMark.countHtml(this._state.counts, rule)}</div>` : '');
+        if (rule) card.setAttribute('data-rule', rule);
         // Drill-through: a ledger group answers "what fired"; the trace answers
         // "on which agent, doing what". Click → Traces filtered to blocked runs.
         card.setAttribute('role', 'button');
@@ -199,6 +238,79 @@ const BlockedLedgerPage = {
         return card;
     },
 
+    /** Latest blocks and holds plus the per-rule mark counts. */
+    async _loadMarks() {
+        this._state.recent = [];
+        this._state.counts = {};
+        if (!window.FeedbackMark) return;
+        try {
+            const res = await fetch('/api/feedback/recent-blocks?window_days=' + this._state.windowDays);
+            this._state.recent = res.ok ? ((await res.json()).items || []) : [];
+        } catch (e) { /* the ledger still renders */ }
+        this._state.counts = await FeedbackMark.loadCounts();
+    },
+
+    async _refreshCounts() {
+        this._state.counts = await FeedbackMark.loadCounts();
+        document.querySelectorAll('.bl-reason[data-rule]').forEach(card => {
+            const slot = card.querySelector('.bl-fbm-count');
+            if (slot) slot.innerHTML = FeedbackMark.countHtml(this._state.counts, card.dataset.rule);
+        });
+    },
+
+    _recentRow(it) {
+        const row = document.createElement('div');
+        row.className = 'bl-toolrow';
+        const how = it.item_kind === 'hold' ? 'Held' : 'Stopped';
+        // A sequence rule or a decision timeout names itself by its title,
+        // once; any other rule shows its title as the chip. Raw ids stay in
+        // the tooltip for support; an unknown id shows as itself.
+        const seq = this._seqTitle(it.function_name) || this._seqTitle(it.rule_id);
+        const dec = !seq && this._isDecision(it) ? (this._reasonCardText(it.reason) || null) : null;
+        const own = seq || dec;
+        const name = own || it.function_name || 'tool';
+        const nameTip = own ? (it.function_name || it.rule_id || '') : '';
+        const kind = own ? '' : (it.rule_id || '');
+        const kindTitle = kind ? this._ruleTitle(kind) : null;
+        row.innerHTML =
+            `<span class="bl-tool-name"${nameTip ? ` title="${this._esc(nameTip)}"` : ''}>${this._esc(name)}</span>` +
+            (kind ? (kindTitle
+                ? `<span class="bl-tool-kind is-title" title="${this._esc(kind)}">${this._esc(kindTitle)}</span>`
+                : `<span class="bl-tool-kind">${this._esc(kind)}</span>`) : '') +
+            `<span class="bl-chip">${how}</span>` +
+            `<span class="bl-tool-when">${this._rel(it.called_at)}</span>` +
+            FeedbackMark.html(it.item_kind, it.item_id, it.mark);
+        return row;
+    },
+
+    /** The title of a sequence rule id (FeedbackMark owns the mapping). */
+    _seqTitle(id) {
+        return window.FeedbackMark && FeedbackMark.sequenceTitle ? FeedbackMark.sequenceTitle(id) : null;
+    },
+
+    /** A rule id's title, as the grouped cards show it (their own data), or null. */
+    _ruleTitle(id) {
+        const hit = ((this._state.data && this._state.data.by_reason) || []).find(r => r && r.rule_id === id && r.rule_title);
+        return hit ? hit.rule_title : null;
+    },
+
+    /** A decision timeout row (audited under the sv.decision tool). */
+    _isDecision(it) {
+        return !!it && (it.rule_id === 'sv.decision' || String(it.function_name || '').startsWith('decision.'));
+    },
+
+    /** The text a grouped card shows for this reason, when a card has it. */
+    _reasonCardText(reason) {
+        const hit = ((this._state.data && this._state.data.by_reason) || []).find(r => r && !r.rule_title && r.reason === reason);
+        return hit ? hit.reason : null;
+    },
+
+    /** "Which tools" lists tools only: sequence rules are listed under "What fired". */
+    _toolsOnly(rows) {
+        return (rows || []).filter(t => t && t.tool_id !== 'sv.call_rule'
+            && !this._seqTitle(t.tool_id) && !this._seqTitle(t.function_name));
+    },
+
     _toolRow(t) {
         const row = document.createElement('div');
         row.className = 'bl-toolrow';
@@ -207,6 +319,7 @@ const BlockedLedgerPage = {
             `<span class="bl-tool-name">${this._esc(t.function_name || t.tool_id || 'tool')}</span>` +
             `<span class="bl-tool-kind ${external ? 'ext' : ''}">${external ? 'External MCP' : 'Built-in'}</span>` +
             `<span class="bl-tool-when">last hit ${this._rel(t.last_at)}</span>` +
+            (window.FeedbackMark ? FeedbackMark.countHtml(this._state.counts, t.tool_id) : '') +
             `<span class="bl-tool-count">${this._BAN('#ef4444', 11)}<b>${Number(t.count).toLocaleString()}</b></span>`;
         row.setAttribute('role', 'button');
         row.tabIndex = 0;
@@ -359,6 +472,7 @@ const BlockedLedgerPage = {
                 padding:2px 7px; border-radius:6px; border:1px solid var(--border-default,#30363d); color:var(--text-secondary,#b1bac4); }
             .bl-tool-kind.ext { color:var(--accent-primary,#5eadb8); border-color:color-mix(in srgb,var(--accent-primary,#5eadb8) 55%,transparent);
                 background:color-mix(in srgb,var(--accent-primary,#5eadb8) 12%,transparent); }
+            .bl-tool-kind.is-title { font:600 11px 'Avenir Next',Avenir,system-ui,sans-serif; letter-spacing:0; text-transform:none; }
             .bl-tool-when { font-size:11px; color:var(--text-muted,#7d8590); }
             .bl-tool-count { margin-left:auto; display:inline-flex; align-items:center; gap:5px;
                 font:700 13px ui-monospace,'JetBrains Mono',Menlo,monospace; color:#ef4444; font-variant-numeric:tabular-nums; }
