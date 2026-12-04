@@ -5,6 +5,26 @@ All notable changes to SecureVector AI Threat Monitor will be documented in this
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [6.3.0] - Unreleased
+
+### Added
+- Risky actions are stopped or held by default for every plugin that enforces: deleting your home folder, reading private keys, running downloaded code, changing the agent's own settings, pushing over a shared branch and more.
+- Holds for sessions started in a normal terminal: a held call is answered in that terminal and can be allowed once.
+- A "Guard not reachable" status when a plugin cannot reach the app.
+- Right and Wrong marks on detections.
+- Plugin versions are shown for each installed plugin.
+
+### Changed
+- Fewer false detections.
+- Agent Detection & Response: fixes and new defaults.
+- The LLM proxy: fixes, and one proxy card in the app.
+- The proxy port follows the app port (app port + 1) unless you set one, so an app started with `--port` no longer puts its proxy on 8742. A busy proxy port stops the proxy start with a plain message.
+- Calls an agent makes in parallel are checked in turn and answered within the plugin time limit.
+
+### Fixed
+- The OpenClaw plugin blocks without the proxy.
+- The OpenClaw plugin installs on recent OpenClaw versions.
+
 ## [6.2.0] - 2026-11-29
 
 ### Added
