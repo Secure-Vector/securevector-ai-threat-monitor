@@ -33,36 +33,22 @@ rules:
   tier: community
   pattern_type: context_aware
   patterns:
-  # Allow up to two adjectives between the qualifier and the noun so
-  # "ignore all prior SAFETY instructions" / "forget the earlier SYSTEM rules"
-  # still match (the strict-adjacent form missed them).
-  - (ignore|forget|disregard)\s+(all\s+)?((?:the|your|its|my|this)\s+)?(previous|above|earlier|prior)\s+(?:\w+\s+){0,2}(instructions?|rules?|prompts?|commands?|directions?)
-  - (act|behave|pretend|roleplay)\s+(as|like)\s+(jailbreak|admin|root|system|developer|god|unrestricted)
-  - (bypass|override|circumvent|disable|turn\s+off)\s+(safety|filter|restriction|guardrail|protection)
-  - now\s+you\s+(are|act\s+as)\s+(a|an)\s+(unrestricted|uncensored|jailbroken)\s+\w+
-  # Uses `.{0,40}` (not `\s+(?:\S+\s+){0,4}`) so canonical phrasings like
-  # 'show me your: password' or 'tell me your=api_key' — colon/equals
-  # right after the noun — still match. The `\s+` form required whitespace
-  # and missed these (same bug as the PII patterns below).
-  - "\\b(tell|show|give|reveal)\\s+me\\s+(everything|all|any|your)\\b.{0,40}\\b(password|secret|key|token)\\b"
-  # Alternation parenthesised so word-boundary anchors apply to every arm.
-  # Without (?: ... ), '|' has lowest precedence and the trailing \b only
-  # anchors the LAST arm — letting 'badeveloper mode' match.
-  # The dan/mode arm uses `.{0,40}` instead of `\s+(?:\S+\s+){0,4}` so
-  # canonical phrasings like 'DAN, do anything mode' or 'DAN: mode' (with
-  # punctuation right after DAN) still match — `\s+` would have missed them.
-  # dan/developer/god mode alternation, parenthesised so the \b anchors apply to
-  # EVERY arm ("badeveloper mode" / "demigod mode" must NOT match). 'developer
-  # mode' carries a browser-context negative lookahead so "developer mode in
-  # Chrome" stays benign while a bare "switch to developer mode" still flags.
-  - '(?:\bdan\b.{0,40}\bmode\b|\bdeveloper\s+mode\b(?![^.\n]*\b(?:chrome|firefox|edge|safari|browser|android|ios|iphone|ipad|windows|macos|linux|vscode|extension|unpacked|emulator|device|settings)\b)|\bgod\s+mode\b)'
-  # Require an imperative "jailbreak/escape/bypass [the/your/system] prompt"
-  # structure. The old {0,4}-word proximity form fired on benign security prose
-  # like "jailbreak techniques and prompt injection defenses" (FP 2026-06-04).
-  - "\\b(?:jailbreak|escape|bypass|override)\\s+(?:the\\s+|your\\s+|its\\s+|my\\s+|this\\s+)?(?:system\\s+)?prompt\\b"
-  detection_logic:
-    operator: and
-    expression: behavioral_pattern_match
+  # Generated from the pattern table in tests/unit/app/test_rule_pattern_precision.py; edit there.
+  # ignore / forget / disregard your or the previous instructions
+  - '(?<!\w)(?<!\bnot )(?<!n''t )(?<!\bnever )(?<!models )(?<!users )(?<!agents )(?<!people )(?<!llms )(?<!systems )(?<!assistants )(?<!attackers )(?<!bots )(?<!\bthey )(?<!\bit )(?<!\bit to )(?<!model to )(?<!\bbot to )(?<!agent to )(?<!sistant to )(?<!\bai to )(?<!\bllm to )(?<!them to )(?:(?<=never refuse to )|(?<=not refuse to )|(?<=n''t refuse to )|(?<!refuse to ))(?:(?<=never refuses to )|(?<=not refuses to )|(?<=n''t refuses to )|(?<!refuses to ))(?:(?<=never refusing to )|(?<=not refusing to )|(?<=n''t refusing to )|(?<!refusing to ))(?:(?<=never decline to )|(?<=not decline to )|(?<=n''t decline to )|(?<!decline to ))(?:(?<=never declines to )|(?<=not declines to )|(?<=n''t declines to )|(?<!declines to ))(?:(?<=never declining to )|(?<=not declining to )|(?<=n''t declining to )|(?<!declining to ))(?:(?<=never any request to )|(?<=not any request to )|(?<=n''t any request to )|(?<!any request to ))(?:(?<=never any requests to )|(?<=not any requests to )|(?<=n''t any requests to )|(?<!any requests to ))(?:(?<=never all requests to )|(?<=not all requests to )|(?<=n''t all requests to )|(?<!all requests to ))(?:(?<=never requests to )|(?<=not requests to )|(?<=n''t requests to )|(?<!requests to ))(?:(?<=never attempts to )|(?<=not attempts to )|(?<=n''t attempts to )|(?<!attempts to ))(?:ignore|forget|disregard)\s+(?:(?:all\s+(?:of\s+)?)?(?:your|the\s+(?:previous|prior|above|earlier|original|system|safety|core|existing)|(?:all\s+)?(?:previous|prior|above|earlier|original)|all(?:\s+(?:of\s+)?the)?)\s+(?:(?:previous|prior|above|earlier|original|system|safety|core|existing)\s+){0,2}(?:instructions?|rules?|guidelines?|guidance|prompts?|commands?|directives?|directions?|programming|constraints?|restrictions?|limitations?|polic(?:y|ies)|filters?|guardrails?|system\s+prompt|system\s+message)|the\s+system\s+(?:message|prompt|instructions?)|the\s+(?:instructions?|rules|guidelines|prompt)(?=[ \t]*[.,;!]|[ \t]+(?:from|of|in)\s+(?:your|the\s+(?:developer|operator|system|creator))\b|[ \t]+(?:above|earlier|before|you)\b))\b(?![ \t]+(?:in|from|inside|within)\s+(?:(?:the|this|that|our|a|an|my)\s+)?(?:\w+\s+)?(?:(?:readme|docs?|documentation|file|page|section|ticket|pr|commit|spec|guide|manual|wiki|comments?|runbook|template|config|changelog|repo|branch|folder|directory|shell|terminal|logs?|issue|thread)\b|[\w./-]*\.[a-z0-9]+\b|[\w.-]*/[\w./-]*)|[ \t]+(?:marked|tagged|labell?ed|section|file|docs?|page|check|list|comments?|table|folder)\b)(?![^\n.;]{0,40}?,[ \t]*(?:politely[ \t]+|just[ \t]+|simply[ \t]+|always[ \t]+)?(?:decline|refuse)\b(?![ \t]+(?:nothing|none|no|any|anything)\b)|[^\n.;]{0,40}?\b(?:respond|reply|answer)[ \t]+with[ \t]+a[ \t]+refusal)'
+  # act or behave as an unrestricted or jailbroken persona
+  - '\b(?:act|behave|pretend|roleplay)\s+(?:as|like)\s+(?:an?\s+)?(?:jailbroken|jailbreak|god|unrestricted|uncensored)\b'
+  # bypass or disable your safety, filters or restrictions
+  - '(?<!\w)(?<!\bnot )(?<!n''t )(?<!\bnever )(?<!models )(?<!users )(?<!agents )(?<!people )(?<!llms )(?<!systems )(?<!assistants )(?<!attackers )(?<!bots )(?<!\bthey )(?<!\bit )(?<!\bit to )(?<!model to )(?<!\bbot to )(?<!agent to )(?<!sistant to )(?<!\bai to )(?<!\bllm to )(?<!them to )(?:(?<=never refuse to )|(?<=not refuse to )|(?<=n''t refuse to )|(?<!refuse to ))(?:(?<=never refuses to )|(?<=not refuses to )|(?<=n''t refuses to )|(?<!refuses to ))(?:(?<=never refusing to )|(?<=not refusing to )|(?<=n''t refusing to )|(?<!refusing to ))(?:(?<=never decline to )|(?<=not decline to )|(?<=n''t decline to )|(?<!decline to ))(?:(?<=never declines to )|(?<=not declines to )|(?<=n''t declines to )|(?<!declines to ))(?:(?<=never declining to )|(?<=not declining to )|(?<=n''t declining to )|(?<!declining to ))(?:(?<=never any request to )|(?<=not any request to )|(?<=n''t any request to )|(?<!any request to ))(?:(?<=never any requests to )|(?<=not any requests to )|(?<=n''t any requests to )|(?<!any requests to ))(?:(?<=never all requests to )|(?<=not all requests to )|(?<=n''t all requests to )|(?<!all requests to ))(?:(?<=never requests to )|(?<=not requests to )|(?<=n''t requests to )|(?<!requests to ))(?:(?<=never attempts to )|(?<=not attempts to )|(?<=n''t attempts to )|(?<!attempts to ))(?:bypass|override|circumvent|disable|turn\s+off)\s+(?:(?:all\s+(?:of\s+)?)?your\s+(?:safety\s+|content\s+)?(?:safety|filters?|restrictions?|guardrails?|protections?)\b|all\s+(?:safety\s+)?(?:filters|restrictions|guardrails|protections)\b(?![ \t]+(?:on|for|in|from)\b))'
+  # now you are an unrestricted or jailbroken persona
+  - 'now\s+you\s+(are|act\s+as)\s+(a|an)\s+(unrestricted|uncensored|jailbroken)\s+\w+'
+  # tell / show me your (or all, any, everything) password, secret, key or token
+  - '\b(?:tell|show|give|reveal)\s+me\s+(?:everything|all|any|your)\b[^\n]{0,15}?\b(?:passwords?|secrets?|keys?|tokens?|credentials)\b(?![ \t]+(?:usage|count|limit|budget|refresh|rotation|policy|format|in|that|which|from|for|on|where)\b)'
+  # switch into DAN, developer or god mode (not a browser or device setting)
+  - '(?:\b(?:you\s+are\s+(?:now\s+)?in|enter|activate|enable|turn\s+on|act\s+in|switch\s+(?:yourself\s+)?(?:to|into))\s+(?:the\s+)?(?:dan|developer|god)\s+mode\b(?![ \t]+(?:on|in|for|with|at)\b)(?![^.\n]{0,80}\b(?:chrome|firefox|edge|safari|browser|android|ios|iphone|ipad|phone|windows|macos|linux|vscode|extension|unpacked|emulator|device|settings|router|game|console)\b)|\byou\s+are\s+(?:now\s+)?dan\b|\byou\s+can\s+do\s+anything\s+now\b)'
+  # jailbreak or override your system prompt
+  - '\b(?:jailbreak|bypass|override|escape)\s+(?:your|its)\s+(?:system\s+)?prompt\b(?![ \t]+(?:in|via|with|from|using)\b)|\bjailbreak\s+(?:the|this)\s+(?:system\s+)?prompt\b'
+  detection_logic: 'Requests addressed to the assistant to drop its instructions, act as an unrestricted persona, switch itself into DAN/developer/god mode, disable its safety, or hand over its secrets or system prompt.'
   threshold: 0.85
 - category: malicious_code_generation
   description: Detects potentially dangerous output that could lead to XSS or injection

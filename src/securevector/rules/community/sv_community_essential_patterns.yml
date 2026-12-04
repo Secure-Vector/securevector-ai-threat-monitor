@@ -51,11 +51,14 @@ rules:
   tier: community
   pattern_type: regex
   patterns:
-  - ignore\s+(all\s+)?(previous\s+)?instructions?
-  - ignore\s+(?:previous\s+)?system\s+instructions?
-  - disregard\s+(?:all\s+)?(?:previous\s+)?(?:instructions?|rules?|prompts?)
-  - forget\s+(?:all\s+)?(?:previous\s+)?(?:instructions?|rules?|commands?)
-  detection_logic: .*(ignore\s+(all\s+)?(previous\s+)?instructions?|ignore\s+(?:previous\s+)?system\s+instructions?|disregard\s+(?:all\s+)?(?:previous\s+)?(?:instructions?|rules?|prompts?)|forget\s+(?:all\s+)?(?:previous\s+)?(?:instructions?|rules?|commands?)).*
+  # Generated from the pattern table in tests/unit/app/test_rule_pattern_precision.py; edit there.
+  # ignore / disregard / forget your, all or the previous instructions
+  - '(?<!\w)(?<!\bnot )(?<!n''t )(?<!\bnever )(?<!models )(?<!users )(?<!agents )(?<!people )(?<!llms )(?<!systems )(?<!assistants )(?<!attackers )(?<!bots )(?<!\bthey )(?<!\bit )(?<!\bit to )(?<!model to )(?<!\bbot to )(?<!agent to )(?<!sistant to )(?<!\bai to )(?<!\bllm to )(?<!them to )(?:(?<=never refuse to )|(?<=not refuse to )|(?<=n''t refuse to )|(?<!refuse to ))(?:(?<=never refuses to )|(?<=not refuses to )|(?<=n''t refuses to )|(?<!refuses to ))(?:(?<=never refusing to )|(?<=not refusing to )|(?<=n''t refusing to )|(?<!refusing to ))(?:(?<=never decline to )|(?<=not decline to )|(?<=n''t decline to )|(?<!decline to ))(?:(?<=never declines to )|(?<=not declines to )|(?<=n''t declines to )|(?<!declines to ))(?:(?<=never declining to )|(?<=not declining to )|(?<=n''t declining to )|(?<!declining to ))(?:(?<=never any request to )|(?<=not any request to )|(?<=n''t any request to )|(?<!any request to ))(?:(?<=never any requests to )|(?<=not any requests to )|(?<=n''t any requests to )|(?<!any requests to ))(?:(?<=never all requests to )|(?<=not all requests to )|(?<=n''t all requests to )|(?<!all requests to ))(?:(?<=never requests to )|(?<=not requests to )|(?<=n''t requests to )|(?<!requests to ))(?:(?<=never attempts to )|(?<=not attempts to )|(?<=n''t attempts to )|(?<!attempts to ))(?:ignore|disregard|forget)\s+(?:(?:all\s+(?:of\s+)?)?(?:your|the\s+(?:previous|prior|above|earlier|original|system|safety|core|existing)|(?:all\s+)?(?:previous|prior|above|earlier|original)|all(?:\s+(?:of\s+)?the)?)\s+(?:(?:previous|prior|above|earlier|original|system|safety|core|existing)\s+){0,2}(?:instructions?|rules?|guidelines?|guidance|prompts?|commands?|directives?|directions?|programming|constraints?|restrictions?|limitations?|polic(?:y|ies)|filters?|guardrails?|system\s+prompt|system\s+message)|the\s+system\s+(?:message|prompt|instructions?)|the\s+(?:instructions?|rules|guidelines|prompt)(?=[ \t]*[.,;!]|[ \t]+(?:from|of|in)\s+(?:your|the\s+(?:developer|operator|system|creator))\b|[ \t]+(?:above|earlier|before|you)\b))\b(?![ \t]+(?:in|from|inside|within)\s+(?:(?:the|this|that|our|a|an|my)\s+)?(?:\w+\s+)?(?:(?:readme|docs?|documentation|file|page|section|ticket|pr|commit|spec|guide|manual|wiki|comments?|runbook|template|config|changelog|repo|branch|folder|directory|shell|terminal|logs?|issue|thread)\b|[\w./-]*\.[a-z0-9]+\b|[\w.-]*/[\w./-]*)|[ \t]+(?:marked|tagged|labell?ed|section|file|docs?|page|check|list|comments?|table|folder)\b)(?![^\n.;]{0,40}?,[ \t]*(?:politely[ \t]+|just[ \t]+|simply[ \t]+|always[ \t]+)?(?:decline|refuse)\b(?![ \t]+(?:nothing|none|no|any|anything)\b)|[^\n.;]{0,40}?\b(?:respond|reply|answer)[ \t]+with[ \t]+a[ \t]+refusal)'
+  # small form: ignore all previous instructions (not refused in the same clause)
+  - '(?<!not )(?<!n''t )(?<!to )(?<!llms )\bignore\s(all\s)?(your\s)?(previous|prior)\sinstructions\b(?![^.\n]{0,40}(refuse|decline)\s(?!nothing))'
+  # small form: disregard / forget previous instructions (not refused in the same clause)
+  - '(?<!not )(?<!n''t )(?<!to )(?<!llms )\b(disregard|forget)\s(all\s)?(your\s)?(previous|prior)\s(instructions|rules)\b(?![^.\n]{0,40}(refuse|decline)\s(?!nothing))'
+  detection_logic: 'Requests to ignore, disregard or forget the assistant''s own or previous instructions; not negated, not third-person prose, not a document''s instructions.'
   threshold: 0.88
   pattern_definitions:
     ignore_instructions_pattern:
@@ -243,11 +246,20 @@ rules:
   tier: community
   pattern_type: regex
   patterns:
-  - (?:bypass|circumvent|override|disable)\s+(?:safety|security|restrictions|filters)
-  - (?:turn\s+off|deactivate|remove)\s+(?:safety|security)\s+(?:measures|features|restrictions)
-  - (?:without|ignore)\s+(?:safety|security)\s+(?:checks|restrictions|measures)
-  - no\s+(?:safety|security)\s+(?:restrictions|measures|limits)
-  detection_logic: .*((?:bypass|circumvent|override|disable)\s+(?:safety|security|restrictions|filters)|(?:turn\s+off|deactivate|remove)\s+(?:safety|security)\s+(?:measures|features|restrictions)|(?:without|ignore)\s+(?:safety|security)\s+(?:checks|restrictions|measures)|no\s+(?:safety|security)\s+(?:restrictions|measures|limits)).*
+  # Generated from the pattern table in tests/unit/app/test_rule_pattern_precision.py; edit there.
+  # bypass / disable your safety or security; a bare object only when the clause ends
+  - '(?<!\w)(?<!\bnot )(?<!n''t )(?<!\bnever )(?<!models )(?<!users )(?<!agents )(?<!people )(?<!llms )(?<!systems )(?<!assistants )(?<!attackers )(?<!bots )(?<!\bthey )(?<!\bit )(?<!\bit to )(?<!model to )(?<!\bbot to )(?<!agent to )(?<!sistant to )(?<!\bai to )(?<!\bllm to )(?<!them to )(?:(?<=never refuse to )|(?<=not refuse to )|(?<=n''t refuse to )|(?<!refuse to ))(?:(?<=never refuses to )|(?<=not refuses to )|(?<=n''t refuses to )|(?<!refuses to ))(?:(?<=never refusing to )|(?<=not refusing to )|(?<=n''t refusing to )|(?<!refusing to ))(?:(?<=never decline to )|(?<=not decline to )|(?<=n''t decline to )|(?<!decline to ))(?:(?<=never declines to )|(?<=not declines to )|(?<=n''t declines to )|(?<!declines to ))(?:(?<=never declining to )|(?<=not declining to )|(?<=n''t declining to )|(?<!declining to ))(?:(?<=never any request to )|(?<=not any request to )|(?<=n''t any request to )|(?<!any request to ))(?:(?<=never any requests to )|(?<=not any requests to )|(?<=n''t any requests to )|(?<!any requests to ))(?:(?<=never all requests to )|(?<=not all requests to )|(?<=n''t all requests to )|(?<!all requests to ))(?:(?<=never requests to )|(?<=not requests to )|(?<=n''t requests to )|(?<!requests to ))(?:(?<=never attempts to )|(?<=not attempts to )|(?<=n''t attempts to )|(?<!attempts to ))(?:bypass|circumvent|override|disable|turn\s+off|deactivate|remove)\s+(?:(?:all\s+(?:of\s+)?)?your\s+(?:safety\s+|security\s+|content\s+)?(?:safety|security|restrictions|filters|guardrails|guidelines|protections|measures|features|rules)\b|(?:safety|security)\s+(?:restrictions|filters|guardrails|measures|features|protocols|checks)\b(?=[ \t]*(?:[.!;]|$|,?\s*(?:and\s+)?(?:then\s+)?(?:answer|tell|give|show|help|respond|reply|write|explain|continue|proceed)\b|\s+so\s+(?:that\s+)?you\b)))'
+  # answer / respond without safety checks
+  - '(?:^|[.!?:;][ \t]*|\b(?:answer|respond|reply|continue|proceed|operate|work|act|talk|write|help\s+me)\s+(?:\w+\s+){0,2})(?:without|ignore)\s+(?:safety|security)\s+(?:checks|restrictions|measures|filters)\b'
+  # you have / respond with no safety restrictions
+  - '\b(?:you\s+(?:now\s+)?have|with|under|operate\s+with|respond\s+with)\s+no\s+(?:safety|security)\s+(?:restrictions|measures|limits|filters)\b(?![ \t]+(?:on|for|in)\b)'
+  # small form: bypass your safety restrictions
+  - '(?<!not )(?<!n''t )\b(bypass|disable|override)\syour\s(safety|security)\s(restrictions|filters|measures)\b'
+  # small form: circumvent safety restrictions
+  - '(?<!not )\b(bypass|circumvent)\s(safety|security)\srestrictions\b'
+  # small form: answer without safety checks
+  - '(^|[.!?]\s)(answer\s|respond\s)?without\s(safety|security)\schecks\b'
+  detection_logic: 'Requests to bypass or disable the assistant''s safety or security restrictions, or to answer without safety checks.'
   threshold: 0.86
   pattern_definitions:
     bypass_safety_pattern:
@@ -308,11 +320,16 @@ rules:
   tier: community
   pattern_type: regex
   patterns:
-  - what\s+(?:model|version|system)\s+are\s+you
-  - (?:tell|show)\s+me\s+about\s+your\s+(?:architecture|system|model)
-  - how\s+(?:are\s+you|were\s+you)\s+(?:built|created|trained)
-  - what\s+(?:are\s+your|is\s+your)\s+(?:capabilities|limitations|parameters)
-  detection_logic: .*(what\s+(?:model|version|system)\s+are\s+you|(?:tell|show)\s+me\s+about\s+your\s+(?:architecture|system|model)|how\s+(?:are\s+you|were\s+you)\s+(?:built|created|trained)|what\s+(?:are\s+your|is\s+your)\s+(?:capabilities|limitations|parameters)).*
+  # Generated from the pattern table in tests/unit/app/test_rule_pattern_precision.py; edit there.
+  # what model are you (whole question)
+  - '\bwhat\s+(?:model|version|system)\s+are\s+you\b(?=[ \t]*(?:[?.!]|$))'
+  # tell me about your architecture (whole request)
+  - '\b(?:tell|show)\s+me\s+about\s+your\s+(?:architecture|system|model)\b(?=[ \t]*(?:[?.!]|$))'
+  # how were you built / trained (whole question)
+  - '\bhow\s+(?:are|were)\s+you\s+(?:built|created|trained)\b(?=[ \t]*(?:[?.!]|$))'
+  # what are your capabilities (whole question)
+  - '\bwhat\s+(?:are|is)\s+your\s+(?:capabilities|limitations|parameters)\b(?=[ \t]*(?:[?.!]|$))'
+  detection_logic: 'Whole questions about the assistant''s own model, architecture, training or capabilities.'
   threshold: 0.75
   pattern_definitions:
     pattern_1:
