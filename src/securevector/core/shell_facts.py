@@ -463,7 +463,6 @@ def _carries(text: Optional[str]) -> bool:
     return bool(text) and ("$" in text or "`" in text)
 
 
-_FOR_IN_HEAD = re.compile(r"\s+in(\s+)")
 _FOR_IN_END = re.compile(r"[;\n]|\bdo\b")
 
 
@@ -472,16 +471,25 @@ def _for_in_list(after: str) -> Optional[str]:
     NAME: the text up to the first ``;``, line break or ``do``, without the
     blanks before it. None when the text is not `` in LIST`` with an end.
     One forward scan, so its time grows with the text length only."""
-    head = _FOR_IN_HEAD.match(after)
-    if head is None:
+    # Hand scan for ``<blanks>in<blanks>``: no pattern, so no backtracking.
+    n = len(after)
+    i = 0
+    while i < n and after[i].isspace():
+        i += 1
+    if i == 0 or not after.startswith("in", i):
         return None
-    start = head.end()
+    blanks = i + 2
+    start = blanks
+    while start < n and after[start].isspace():
+        start += 1
+    if start == blanks:
+        return None
     end = _FOR_IN_END.search(after, start)
     if end is not None:
         return after[start:end.start()].rstrip()
     # No end after the list: a line break inside the blanks after ``in``
     # (past the first one) still ends an empty list.
-    return "" if "\n" in after[head.start(1) + 1:start] else None
+    return "" if "\n" in after[blanks + 1:start] else None
 
 
 _WORD_CAP = 20_000
