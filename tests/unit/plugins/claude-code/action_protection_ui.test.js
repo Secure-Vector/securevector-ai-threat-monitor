@@ -60,7 +60,7 @@ test('settings route: the setting change needs a person in the app', () => {
 test('index.html pins the changed scripts at their new versions', () => {
   const html = read('index.html');
   assert.match(html, /js\/pages\/settings\.js\?v=39"/);
-  assert.match(html, /js\/pages\/blocked-ledger\.js\?v=11"/);
+  assert.match(html, /js\/pages\/blocked-ledger\.js\?v=12"/);
 });
 
 test('ledger: an action-rule block reads as the rule title and reason', () => {
@@ -72,7 +72,7 @@ test('ledger: an action-rule block reads as the rule title and reason', () => {
     reason: 'sv.action.private_key_read (hold): reads a private key file', count: 2, tools: 1, agents: 1,
     tool_names: 'Read', last_at: null, rule_id: 'sv.action.private_key_read', rule_title: 'Private key read',
     rule_reason: 'reads a private key file', rule_effect: 'hold',
-  }, 4);
+  }, 4, true); // expanded: the reason shows only in an open row
   assert.match(card.innerHTML, /Private key read/);
   assert.match(card.innerHTML, /reads a private key file/);
   assert.match(card.innerHTML, /Held/);

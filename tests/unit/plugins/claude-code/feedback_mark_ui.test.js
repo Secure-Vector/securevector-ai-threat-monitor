@@ -190,7 +190,7 @@ test('index loads the component before the pages, with bumped pins', () => {
   const i = html.indexOf('/js/components/feedback-mark.js?v=');
   assert.ok(i > 0 && i < html.indexOf('/js/pages/threats.js?v='));
   assert.match(html, /\/js\/pages\/threats\.js\?v=325"/);
-  assert.match(html, /\/js\/pages\/blocked-ledger\.js\?v=11"/);
+  assert.match(html, /\/js\/pages\/blocked-ledger\.js\?v=12"/);
   assert.match(html, /\/js\/pages\/rules\.js\?v=16"/);
   assert.match(html, /\/js\/api\.js\?v=352"/);
   assert.match(read('js/api.js'), /\\\/api\\\/feedback\\\/marks/);
