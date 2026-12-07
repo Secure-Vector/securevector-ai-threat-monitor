@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+import threading
 
 import pytest
 
@@ -26,14 +27,30 @@ def _close_databases_opened_by_the_test(monkeypatch):
     for db in opened:
         if getattr(db, "_connection", None) is None:
             continue
-        try:
-            asyncio.run(asyncio.wait_for(db.disconnect(), 5.0))
-        except Exception:  # noqa: BLE001 - best effort: stop its thread at least
-            conn, db._connection = db._connection, None
-            # aiosqlite 0.22 renamed _stop_running() to stop().
-            stop = getattr(conn, "stop", None) or getattr(conn, "_stop_running", None)
+        # Close on a helper thread and give up after five seconds. A
+        # connection opened on another event loop can leave ``disconnect``
+        # waiting for an answer that is delivered to that other loop, and a
+        # timeout inside the same loop does not always get control back, so
+        # the wait is bounded from outside instead.
+        failed = []
+
+        def _disconnect(db=db, failed=failed):
             try:
-                if stop is not None:
-                    stop()
-            except Exception:  # noqa: BLE001 - best effort at teardown
-                logging.getLogger(__name__).debug("database thread not stopped", exc_info=True)
+                asyncio.run(db.disconnect())
+            except Exception:  # noqa: BLE001 - reported to the fallback below
+                failed.append(True)
+
+        closer = threading.Thread(target=_disconnect, name="test-db-close", daemon=True)
+        closer.start()
+        closer.join(5.0)
+        if not closer.is_alive() and not failed and getattr(db, "_connection", None) is None:
+            continue
+        # Not closed in time: stop its worker thread at least.
+        conn, db._connection = getattr(db, "_connection", None), None
+        # aiosqlite 0.22 renamed _stop_running() to stop().
+        stop = getattr(conn, "stop", None) or getattr(conn, "_stop_running", None)
+        try:
+            if stop is not None:
+                stop()
+        except Exception:  # noqa: BLE001 - best effort at teardown
+            logging.getLogger(__name__).debug("database thread not stopped", exc_info=True)
