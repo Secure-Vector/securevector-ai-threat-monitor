@@ -375,7 +375,7 @@ class TestLogs:
                 assert w not in msg
 
     @pytest.mark.asyncio
-    async def test_debug_preview_is_redacted(self, caplog):
+    async def test_debug_log_holds_no_key(self, caplog):
         async def handler(request):
             return httpx.Response(200, json={"model": "gpt-4o", "choices": [{"message": {"content": "ok"}}]})
 
@@ -385,7 +385,7 @@ class TestLogs:
         body = {"model": "gpt-4o", "messages": [{"role": "user", "content": f"use key {key} please"}]}
         await _body(await p.handle_request(_request(CHAT, body)))
         assert all(key not in r.getMessage() for r in caplog.records)
-        assert any("input preview" in r.getMessage() for r in caplog.records)
+        assert all("please" not in r.getMessage() for r in caplog.records)
 
 
 # ---------------------------------------------------------------------------
@@ -547,3 +547,20 @@ class TestErrorShapes:
         data = json.loads(await _body(resp))
         assert resp.status_code == 429 and data["type"] == "error"
         assert "SecureVector" in data["error"]["message"]
+
+
+class TestPromptNeverLogged:
+
+    @pytest.mark.asyncio
+    async def test_debug_log_has_no_prompt_text_or_key(self, caplog, capsys):
+        key = "sk-proj-" + "Zq7" * 16
+        marker = "plumtreeorchard"
+        body = {"model": "gpt-4o", "messages": [{"role": "user", "content": f"{marker} my key {key}"}]}
+        p = _make_proxy("openai", lambda r: httpx.Response(200, json={"choices": []}),
+                        _settings(scan=False))
+        with caplog.at_level(logging.DEBUG):
+            await p.handle_request(_request(CHAT, body, headers={"authorization": f"Bearer {key}"}))
+        logged = caplog.text + capsys.readouterr().out
+        assert key not in logged and "Zq7Zq7" not in logged
+        assert marker not in logged
+        assert "Scanning input" in logged

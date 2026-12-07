@@ -123,7 +123,9 @@ def keep_value(key: str, value: Any) -> Optional[str]:
 
 # --- reading files by shape -----------------------------------------------------------------
 
-_ENV_LINE = re.compile(r"^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_.-]*)\s*[=:]\s*(.*?)\s*$")
+# The value runs to the end of the line; the caller strips its trailing
+# blanks (a lazy value before ``\s*$`` took time growing with the square).
+_ENV_LINE = re.compile(r"^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_.-]*)\s*[=:]\s*(.*)$")
 _NETRC_PAIR = re.compile(r"\b(password|login|account)\s+(\S+)")
 
 
@@ -160,7 +162,7 @@ def extract_values(text: str, name: str = "") -> List[str]:
             _pairs(json.loads(text), "", found)
             structured = True
         except ValueError:
-            pass
+            pass  # not JSON after all: read by the other parsers or by lines below
     if base.endswith((".yml", ".yaml")):
         try:
             import yaml
@@ -181,14 +183,14 @@ def extract_values(text: str, name: str = "") -> List[str]:
                 found += [(k, v) for k, v in parser[section].items() if isinstance(v, str)]
             structured = True
         except configparser.Error:
-            pass
+            pass  # not INI after all: read by lines below
     if not structured:
         for line in text.splitlines():
             if line.lstrip().startswith(("#", ";", "//")):
                 continue
             m = _ENV_LINE.match(line)
             if m:
-                found.append((m.group(1), _unquote(m.group(2))))
+                found.append((m.group(1), _unquote(m.group(2).rstrip())))
     out, seen = [], set()
     for k, v in found:
         kept = keep_value(k, _unquote(v) if isinstance(v, str) else v)

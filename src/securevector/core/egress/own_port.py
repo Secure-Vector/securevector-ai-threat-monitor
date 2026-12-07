@@ -81,14 +81,14 @@ def _machine() -> Tuple[frozenset, frozenset]:
             short = name.split(".")[0]
             names.update({name, short, short + ".local"})
     except OSError:
-        pass
+        pass  # no host name: loopback names and the addresses below still apply
     for family, probe in ((socket.AF_INET, "192.0.2.1"), (socket.AF_INET6, "2001:db8::1")):
         try:
             with socket.socket(family, socket.SOCK_DGRAM) as s:
                 s.connect((probe, 9))
                 addrs.add(ipaddress.ip_address(s.getsockname()[0].split("%")[0]))
         except (OSError, ValueError):
-            pass
+            pass  # no route for this family: it has no outward address to add
     _LOCAL_CACHE.update(at=now, names=frozenset(names), addrs=frozenset(addrs))
     return _LOCAL_CACHE["names"], _LOCAL_CACHE["addrs"]
 
@@ -431,7 +431,9 @@ _PRINTF_RE = re.compile(
     r"printf\s+(?:--\s+)?(?P<q>['\"])(?P<fmt>[^'\"]*)(?P=q)"
     r"(?P<args>(?:[ \t]+(?:'[^']*'|\"[^\"$`]*\"|[^\s;&|)'\"`$<>]+))*)")
 _PRINTF_SPEC_RE = re.compile(r"%(%|[-+ #0]*\d*(?:\.\d+)?[sdiu])")
-_GROUP_RE = re.compile(r"\{(?P<list>[^{}\s$]*,[^{}\s$]*)\}|\{(?P<a>-?\d{1,6})\.\.(?P<b>-?\d{1,6})\}"
+# The list's first run stops at its first comma, so the split is fixed and
+# the scan stays linear.
+_GROUP_RE = re.compile(r"\{(?P<list>[^{}\s$,]*,[^{}\s$]*)\}|\{(?P<a>-?\d{1,6})\.\.(?P<b>-?\d{1,6})\}"
                        r"|\[(?P<ga>\d{1,6})-(?P<gb>\d{1,6})\]")
 _MAX_ALTERNATIVES = 64
 
@@ -458,6 +460,14 @@ def _printf_filled(text: str) -> str:
     return _PRINTF_RE.sub(fill, text) if "printf" in text else text
 
 
+def _trailing_digits(text: str) -> str:
+    """The digits at the end of ``text``, read backwards from its end."""
+    i = len(text)
+    while i > 0 and text[i - 1].isdecimal():
+        i -= 1
+    return text[i:]
+
+
 def _group_options(m, text: str, ports: frozenset) -> list:
     """What one brace group or curl glob range can stand for. A long range
     gives only the options that would make one of ``ports`` with the
@@ -469,7 +479,7 @@ def _group_options(m, text: str, ports: frozenset) -> list:
     lo, hi = min(a, b), max(a, b)
     if hi - lo < _MAX_ALTERNATIVES:
         return [str(i) for i in range(lo, hi + 1)]
-    before = re.search(r"\d*$", text[:m.start()]).group(0)
+    before = _trailing_digits(text[:m.start()])
     after = re.match(r"\d*", text[m.end():]).group(0)
     out = []
     for p in ports:

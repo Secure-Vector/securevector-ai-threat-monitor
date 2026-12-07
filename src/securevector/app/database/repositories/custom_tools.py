@@ -28,17 +28,6 @@ _AUDIT_GENESIS_HASH = "GENESIS"
 _AUDIT_WRITE_LOCK = LoopSafeLock()
 
 
-class _NoLock:
-    async def __aenter__(self):
-        return None
-
-    async def __aexit__(self, *exc):
-        return None
-
-
-_NO_LOCK = _NoLock()
-
-
 @contextlib.asynccontextmanager
 async def _audit_section(db, conn):
     """The read-tail -> insert section of an audit write. The database's

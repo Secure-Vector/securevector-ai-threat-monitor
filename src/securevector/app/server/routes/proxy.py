@@ -230,7 +230,7 @@ def _remove_pid_file() -> None:
     try:
         path.unlink()
     except FileNotFoundError:
-        pass
+        pass  # already gone: nothing to remove
     except Exception:
         logger.debug("Could not remove the proxy pid file", exc_info=True)
 
@@ -256,7 +256,7 @@ class _AdoptedProcess:
             try:
                 os.kill(self.pid, sig)
             except ProcessLookupError:
-                pass
+                pass  # it already ended, which is what the signal asked for
 
     def terminate(self) -> None:
         self._signal(signal.SIGTERM)

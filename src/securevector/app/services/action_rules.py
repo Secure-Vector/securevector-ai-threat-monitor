@@ -289,7 +289,6 @@ SSH_COMMAND_OPTIONS = frozenset({"proxycommand", "localcommand", "knownhostscomm
 # Interpreter calls that delete a path named in the same code.
 DELETE_CALLS = ("shutil.rmtree", "os.remove", "os.unlink", "rmtree", "unlink(", "fs.rm", "rimraf",
                 "FileUtils.rm_rf", "FileUtils.rm")
-OVERWRITE_WORDS = frozenset({"truncate", "dd", "shred"})
 # Bare relative names that mean the whole working folder.
 WHOLE_FOLDER_NAMES = frozenset({".git", ".", "*", ".*", ".."})
 
@@ -1317,6 +1316,22 @@ def _git_config_risky(words: Sequence[str]) -> bool:
     return False
 
 
+def _mode_clause(clause: str) -> Optional[Tuple[str, str]]:
+    """(who, perms) of a symbolic chmod clause ``[ugoa]*[+=][rwxXst]*``, or
+    None. Read in one pass."""
+    for j, ch in enumerate(clause):
+        if ch in "+=":
+            break
+        if ch not in "ugoa":
+            return None
+    else:
+        return None
+    perms = clause[j + 1:]
+    if any(ch not in "rwxXst" for ch in perms):
+        return None
+    return clause[:j], perms
+
+
 def _risky_mode(words: Sequence[str]) -> bool:
     """``chmod`` that makes a file world-writable or setuid/setgid."""
     try:
@@ -1331,10 +1346,10 @@ def _risky_mode(words: Sequence[str]) -> bool:
             special = w[0] if len(w) == 4 else "0"
             return digits[-1] in "2367" or special in "246"
         for clause in w.split(","):
-            m = re.fullmatch(r"([ugoa]*)([+=])([rwxXst]*)", clause)
-            if not m:
+            parts = _mode_clause(clause)
+            if parts is None:
                 continue
-            who, _op, perms = m.groups()
+            who, perms = parts
             if "w" in perms and (not who or "o" in who or "a" in who):
                 if who:
                     return True

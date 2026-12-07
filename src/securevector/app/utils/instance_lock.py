@@ -82,7 +82,7 @@ def _unlock(fd: int) -> None:
 
             fcntl.flock(fd, fcntl.LOCK_UN)
     except OSError:
-        pass
+        pass  # closing the descriptor next releases the lock anyway
 
 
 def _read(path: Path) -> dict:
@@ -167,7 +167,7 @@ def release(data_dir: Optional[Path] = None) -> None:
             try:
                 os.close(x)
             except OSError:
-                pass
+                pass  # already closed: nothing left to release
 
 
 def release_all() -> None:

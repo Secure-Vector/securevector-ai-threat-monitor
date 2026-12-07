@@ -49,7 +49,9 @@ MOVE_KEYS = (("source", "destination"), ("src", "dst"))
 PATCH_KEYS = ("input", "patch", "patchText", "patch_text", "command")
 COMMAND_KEYS = ("command", "cmd", "script", "CommandLine", "command_line")
 # Headers may be indented (a patch pasted inside other text).
-_PATCH_HEADER = re.compile(r"^[ \t]*\*\*\* (?:Add|Update|Delete) File: (.+?)\s*$|^[ \t]*\*\*\* Move to: (.+?)\s*$",
+# The name runs to the end of its line; the caller strips the blanks around
+# it. A greedy run with no trailing pattern keeps this linear in the text.
+_PATCH_HEADER = re.compile(r"^[ \t]*\*\*\* (?:Add|Update|Delete) File: (.+)$|^[ \t]*\*\*\* Move to: (.+)$",
                            re.M)
 SHELL_NAMES = frozenset({
     "sh", "bash", "zsh", "dash", "ksh", "mksh", "ash", "yash", "fish", "csh", "tcsh", "source", ".",

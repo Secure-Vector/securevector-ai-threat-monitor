@@ -112,6 +112,45 @@ def test_at_most_one_refusal_row_per_task_per_minute(env, peer, monkeypatch):
     assert _events(manager, tid).count("attach_refused") == 2
 
 
+def test_linux_without_proc_or_helpers_answers_at_once(env, monkeypatch):
+    """Linux as a CI runner may present it: /proc gives nothing this test
+    can use, and any helper program would hang. With no agent recorded the
+    connection is accepted as before, within seconds, and no program runs."""
+    import subprocess
+    import time
+
+    client, manager, host, tid = env
+    ac.reset()
+    monkeypatch.setenv("SV_DECISION_PEER_CHECK", "1")
+    monkeypatch.setattr(decisions.sys, "platform", "linux")
+    monkeypatch.setattr(ac.sys, "platform", "linux")
+    real_listdir, real_open = os.listdir, open
+
+    def no_proc_listdir(path="."):
+        if str(path).startswith("/proc"):
+            raise FileNotFoundError(path)
+        return real_listdir(path)
+
+    def no_proc_open(path, *a, **k):
+        if str(path).startswith("/proc"):
+            raise FileNotFoundError(path)
+        return real_open(path, *a, **k)
+
+    def hanging_run(*a, **k):
+        time.sleep(60)
+
+    monkeypatch.setattr(os, "listdir", no_proc_listdir)
+    monkeypatch.setattr("builtins.open", no_proc_open)
+    monkeypatch.setattr(subprocess, "run", hanging_run)
+    monkeypatch.setattr(subprocess, "check_output", hanging_run)
+    start = time.monotonic()
+    with _local(client).websocket_connect(f"/api/terminals/tasks/{tid}/ws", headers=WS_HEADERS) as ws:
+        assert ws.receive_json()["t"] == "replay"
+        ws.close()
+    assert time.monotonic() - start < 5
+    assert "attach_refused" not in _events(manager, tid)
+
+
 def test_lookup_off_is_accepted_as_today(env, peer, monkeypatch):
     client, manager, host, tid = env
     monkeypatch.setenv("SV_DECISION_PEER_CHECK", "0")

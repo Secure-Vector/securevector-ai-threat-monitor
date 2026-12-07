@@ -35,14 +35,12 @@ Text only and never raises: any internal failure returns ``known=False``.
 from __future__ import annotations
 
 import functools
-import os
 import re
 from dataclasses import dataclass, field
 from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 from urllib.parse import urlsplit
 
 from securevector.core.shell_parse import (
-    INSPECT_CODE_REASONS,
     ROUTINE_CODE_REASONS,
     Simple,
     flat_words,
@@ -465,6 +463,27 @@ def _carries(text: Optional[str]) -> bool:
     return bool(text) and ("$" in text or "`" in text)
 
 
+_FOR_IN_HEAD = re.compile(r"\s+in(\s+)")
+_FOR_IN_END = re.compile(r"[;\n]|\bdo\b")
+
+
+def _for_in_list(after: str) -> Optional[str]:
+    """The list of a ``for NAME in LIST`` loop, read from the text after
+    NAME: the text up to the first ``;``, line break or ``do``, without the
+    blanks before it. None when the text is not `` in LIST`` with an end.
+    One forward scan, so its time grows with the text length only."""
+    head = _FOR_IN_HEAD.match(after)
+    if head is None:
+        return None
+    start = head.end()
+    end = _FOR_IN_END.search(after, start)
+    if end is not None:
+        return after[start:end.start()].rstrip()
+    # No end after the list: a line break inside the blanks after ``in``
+    # (past the first one) still ends an empty list.
+    return "" if "\n" in after[head.start(1) + 1:start] else None
+
+
 _WORD_CAP = 20_000
 
 
@@ -711,15 +730,15 @@ class _Facts:
             return [v]
         src = self.command
         after = src[a.end:a.end + 4096] if 0 <= a.end <= len(src) and src[a.start:a.end] == a.name else ""
-        m = re.match(r"\s+in\s+(.*?)\s*(?:;|\n|\bdo\b)", after, re.S)
-        if m:
-            words = m.group(1).split()
+        listed = _for_in_list(after)
+        if listed is not None:
+            words = listed.split()
             out: List[str] = []
-            base = a.end + after.find(m.group(1))
+            base = a.end + after.find(listed)
             for w in words:
                 w = w.strip("'\"")
                 if _WHOLE_SUBST.match(w):
-                    out += self._producer_values(self._kid_producer(cmds, base, base + len(m.group(1)), a.depth))
+                    out += self._producer_values(self._kid_producer(cmds, base, base + len(listed), a.depth))
                 elif "$" in w and not w.startswith(("$HOME", "${HOME}")) or "`" in w:
                     out.append(_dyn("*"))
                 else:
@@ -1398,7 +1417,8 @@ class _Facts:
 
     def h_archive(self, name: str, args: List[str]) -> None:
         if name in ("tar", "gtar", "bsdtar"):
-            return self._tar(args)
+            self._tar(args)
+            return
         if name == "zip":
             opts, ops = _scan(args, "bntP", set())
             rec = _has(opts, "-r", "-R")
@@ -1564,14 +1584,16 @@ class _Facts:
 
     def h_interp(self, name: str, args: List[str]) -> None:
         if name == "perl":
-            return self.h_perl(name, args)
+            self.h_perl(name, args)
+            return
         if name.startswith("python") or name.startswith("pypy"):
             mod = None
             for k, a in enumerate(args):
                 if a == "-m" and k + 1 < len(args):
                     mod = args[k + 1]
                     if mod == "twine":
-                        return self.h_publish("twine", args[k + 2:])
+                        self.h_publish("twine", args[k + 2:])
+                        return
                     break
             code_opts, arg_opts = ("-c", "-m"), ("-W", "-X")
         elif name in ("node", "nodejs", "deno", "bun"):
@@ -1847,7 +1869,8 @@ class _Facts:
         if not remote_src and not remote_dst:
             return
         if dry:
-            return self.net(name, "fetch", [_remote_spec(s) for s in srcs + ([dst] if dst else [])])
+            self.net(name, "fetch", [_remote_spec(s) for s in srcs + ([dst] if dst else [])])
+            return
         hosts = [_remote_spec(s) for s in srcs + ([dst] if dst else [])]
         if remote_dst and len(remote_src) < len(srcs):
             direction = "send"
@@ -1889,7 +1912,8 @@ class _Facts:
         if git_dir is not None:
             self._git_dir = git_dir
         if sub == "push":
-            return self._git_push(rest)
+            self._git_push(rest)
+            return
         if sub in ("fetch", "pull", "clone", "ls-remote"):
             _o, ops = _scan(rest, "objuc", {"origin", "branch", "depth", "jobs", "upload-pack", "config",
                                               "reference", "separate-git-dir", "template", "filter"})
@@ -1898,9 +1922,11 @@ class _Facts:
                 target = ops[1] if len(ops) > 1 else re.sub(r"\.git$", "", _basename(ops[0].split(":")[-1]))
                 if target:
                     self.path("writes", self._git_rel(target), recursive=True)
-            return self.net("git", "fetch", hosts)
+            self.net("git", "fetch", hosts)
+            return
         if sub in ("remote", "submodule") and rest[:1] == ["update"]:
-            return self.net("git", "fetch", [])
+            self.net("git", "fetch", [])
+            return
         if sub == "clean":
             opts, ops = _scan(rest, "e", {"exclude"})
             if _has(opts, "-n", "--dry-run"):
@@ -1911,7 +1937,8 @@ class _Facts:
                     u.pattern = True
             return
         if sub == "config":
-            return self._git_config(rest)
+            self._git_config(rest)
+            return
         if sub == "rm":
             opts, ops = _scan(rest)
             if _has(opts, "--cached"):
@@ -1978,7 +2005,8 @@ class _Facts:
                     ("insteadof", "pushinsteadof"))):
                 override = True
         if _has(opts, "-n", "--dry-run"):
-            return self.net("git", "fetch", [])
+            self.net("git", "fetch", [])
+            return
         repo = (_vals(opts, "--repo") or [None])[0]
         remote = ops[0] if ops else repo
         refspecs = ops[1:]
@@ -2046,8 +2074,10 @@ class _Facts:
         if verb_idx is None:
             if any(w in ("ls", "list", "show", "describe", "cat", "du", "stat", "info") or
                    w.startswith(("list-", "describe-", "get-", "show-")) for w in pos):
-                return self.net(name, "fetch", [_host_of(o) for o in pos if "://" in o])
-            return self.net(name, "both", [])
+                self.net(name, "fetch", [_host_of(o) for o in pos if "://" in o])
+                return
+            self.net(name, "both", [])
+            return
         verb, ops = pos[verb_idx], pos[verb_idx + 1:]
         hosts: List[Optional[str]] = []
         if verb in _COPY_VERBS and len(ops) >= 2:
@@ -2548,17 +2578,17 @@ def _last_component_fragments(pats: Tuple[str, ...]):
     run of each brace alternative of its last path component. A pattern
     whose last component has an alternative with no literal text (``*``) is
     left out (every word is checked against it)."""
-    from securevector.core.shell_paths import _BRACE_GROUP, _GLOB_RUN_SPLIT, _VAR
+    from securevector.core.shell_paths import _BRACE_GROUP, _GLOB_RUN_SPLIT, _vars_to_any
 
     have, runs = set(), set()
     for pat in pats:
         comps = [x for x in pat.split("/") if x]
         if not comps or len(pat) > 512 or "\\" in pat:
             continue
-        last = _VAR.sub("*", comps[-1])
+        last = _vars_to_any(comps[-1])
         if set(last) <= set("*?") and len(comps) >= 2 and comps[-2] != "~":
             # "dir/*": every match (whole, or by the "dir/*" tail) holds "dir/".
-            last = _VAR.sub("*", comps[-2]) + "/" + last
+            last = _vars_to_any(comps[-2]) + "/" + last
         alts = brace_expand(last)
         if alts is None:
             flat = last

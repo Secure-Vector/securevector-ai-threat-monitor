@@ -145,7 +145,7 @@ class _OwnerOnlyRotatingFileHandler(RotatingFileHandler):
         try:
             os.chmod(self.baseFilename, 0o600)
         except OSError:
-            pass
+            pass  # the file was created 0o600 above; this only tightens an older one
         return os.fdopen(fd, "a", encoding=self.encoding)
 
     def handle(self, record):
@@ -179,8 +179,8 @@ def configure_child_logging(path: str) -> logging.Handler:
 if os.environ.get(PROXY_LOG_ENV):
     try:
         configure_child_logging(os.environ[PROXY_LOG_ENV])
-    except Exception:
-        pass
+    except Exception as _log_error:  # noqa: BLE001 - the proxy runs without its log file
+        sys.stderr.write(f"[llm-proxy] log file not set up: {type(_log_error).__name__}\n")
 
 
 # Security: Allowed hosts for target URLs (prevents SSRF to internal services)
@@ -620,16 +620,6 @@ def _model_name(body: object) -> str:
     if isinstance(body, dict):
         return str(body.get("model") or "")[:80]
     return ""
-
-
-def _redacted_preview(text: str, limit: int = 200) -> str:
-    """Debug-only preview with secrets removed by the app's redaction."""
-    try:
-        from securevector.app.utils.redaction import redact_secrets
-        redacted, _count = redact_secrets(text)
-    except Exception:
-        return "[preview unavailable]"
-    return redacted[:limit].replace("\n", " ")
 
 
 class _WindowScanner:
@@ -2108,10 +2098,8 @@ class LLMProxy:
             input_text = re.sub(r'\[message_id:\s*[^\]]+\]', '', input_text).strip()
             if input_text:
                 self.stats["scanned"] += 1
-                # Sizes only: prompt text never goes into INFO logs or the console.
+                # Sizes only: prompt text never goes into any log or the console.
                 print(f"[llm-proxy] 🔍 Scanning input ({len(input_text)} chars)")
-                if logger.isEnabledFor(logging.DEBUG):
-                    logger.debug("[llm-proxy] input preview: %s", _redacted_preview(input_text))
 
                 # Check block mode first to record correct action
                 settings = await self.check_settings()

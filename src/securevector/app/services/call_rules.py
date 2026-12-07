@@ -1482,8 +1482,38 @@ def _value_hit(sid: str, tool_name: Any, args: Mapping, cwd: Optional[str], home
 
 
 _GIT_STAGE = re.compile(r"\bgit\s+(?:add|commit|stash)\b")
-_GIT_BROAD = re.compile(r"\bgit\s+(?:add\s+(?:[^;&|]*\s)?(?:-A|--all|-u|--update|\.)(?=\s|$)|"
-                        r"commit\s+(?:[^;&|]*\s)?(?:-a|--all|-[a-zA-Z]*a[a-zA-Z]*)(?=\s|$))")
+_GIT_VERB = re.compile(r"\bgit\s+(add|commit)\s+")
+_SEGMENT_SPLIT = re.compile(r"[;&|]")
+_ADD_ALL = frozenset({"-A", "--all", "-u", "--update", "."})
+
+
+def _commit_all(word: str) -> bool:
+    """``-a``, ``--all``, or a bundle of short flags holding ``a``."""
+    flags = word[1:]
+    return word == "--all" or (word[:1] == "-" and flags.isascii() and flags.isalpha() and "a" in flags)
+
+
+def _git_broad(command: str) -> bool:
+    """``git add`` of everything (``-A``, ``--all``, ``-u``, ``--update``,
+    ``.``) or ``git commit -a``, in one ``;``/``&``/``|`` segment. A word
+    counts when a blank or the end of the command follows it. Each segment
+    is split into words once, so the time grows with the length only."""
+    segments = _SEGMENT_SPLIT.split(command)
+    last = len(segments) - 1
+    for i, segment in enumerate(segments):
+        seen = set()
+        for m in _GIT_VERB.finditer(segment):
+            verb = m.group(1)
+            if verb in seen:
+                continue  # a later one reads a tail of the same words
+            seen.add(verb)
+            rest = segment[m.end():]
+            words = rest.split()
+            if words and not (i == last or rest[-1].isspace()):
+                words = words[:-1]  # the last word runs into a separator
+            if any((w in _ADD_ALL) if verb == "add" else _commit_all(w) for w in words):
+                return True
+    return False
 
 
 def _taint_hit(sid: str, tool_name: Any, args: Mapping, send: _Send, now: datetime) -> bool:
@@ -1497,7 +1527,7 @@ def _taint_hit(sid: str, tool_name: Any, args: Mapping, send: _Send, now: dateti
     command = _ti.command_text(args) or ""
     bases = {posixpath.basename(p) for p in tainted}
     names_it = any(_fold(w) in tainted or posixpath.basename(_fold(w)) in bases for w in _words(command))
-    if _GIT_STAGE.search(command) and (names_it or _GIT_BROAD.search(command)):
+    if _GIT_STAGE.search(command) and (names_it or _git_broad(command)):
         return True
     return names_it and send.any
 

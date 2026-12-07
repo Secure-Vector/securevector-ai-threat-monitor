@@ -223,7 +223,7 @@ def real_variants(use: PathUse, raw: str, cwd: Optional[str], home: Optional[str
             if real is not None and real != p:
                 uses.append(file_use(real, cwd, home))
     except (OSError, ValueError):
-        pass
+        pass  # unreadable or invalid path (e.g. a NUL byte): no file there to link to
     return uses
 
 

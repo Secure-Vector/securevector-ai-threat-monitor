@@ -16,6 +16,28 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 os.environ.setdefault("SV_NATIVE_APPROVALS", "0")
 
 
+# CI only: a test still running after 240 s ends the run, so one hang does
+# not hold the job. The stack is printed at 180 s by pytest's own
+# faulthandler_timeout (set in the workflow), which writes past the capture.
+_HANG_EXIT_SECONDS = float(os.environ.get("SV_TEST_HANG_EXIT_SECONDS", "240")) if os.environ.get("CI") else 0
+
+
+@pytest.hookimpl(hookwrapper=True)
+def pytest_runtest_protocol(item, nextitem):
+    if not _HANG_EXIT_SECONDS:
+        yield
+        return
+    import threading
+
+    timer = threading.Timer(_HANG_EXIT_SECONDS, os._exit, args=(3,))
+    timer.daemon = True
+    timer.start()
+    try:
+        yield
+    finally:
+        timer.cancel()
+
+
 # ---------------------------------------------------------------------------
 # Home isolation (safety net for every test)
 #

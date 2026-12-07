@@ -36,7 +36,6 @@ def _rules() -> Tuple[LastResortRule, ...]:
 LAST_RESORT_RULES: Tuple[LastResortRule, ...] = _rules()
 
 _BY_ID = {r.tool_id: r for r in LAST_RESORT_RULES}
-_HOME = "~"
 
 
 def matches_last_resort(tool_id: str) -> Optional[LastResortRule]:

@@ -391,42 +391,45 @@ async def _evaluate_full(request, http_request, token: "_Deadline", answer=None,
     from securevector.app.services import call_rules
 
     out = None
+    # The session's turn is held by the route (evaluate_egress).
     try:
-        if True:  # the session's turn is held by the route (evaluate_egress)
+        try:
+            started = call_rules._now()
+            out = await _evaluate_egress(request, http_request, token)
+            if out is None:
+                return None
+            # The note is part of the commit: an after-call row for this
+            # call (which can follow the answer at once) must find it.
             try:
-                started = call_rules._now()
-                out = await _evaluate_egress(request, http_request, token)
-                if out is None:
-                    return None
-                # The note is part of the commit: an after-call row for this
-                # call (which can follow the answer at once) must find it.
-                try:
-                    audit_session, verified = await _session_binding(http_request, request.session_id)
-                    await call_rules.after_evaluate(
-                        token.txdb or get_database(), request.tool_name, request.runtime_kind, audit_session,
-                        request.tool_input or {}, request.cwd, verified=verified, response=out, started=started,
-                        prepared=token.prepared)
-                except Exception as e:  # noqa: BLE001 - the answer stands
-                    logger.warning("Call rule note skipped: %s", type(e).__name__)
-                # The final commit, unless the route abandoned it at its cap:
-                # then everything above is rolled back and the route's hold
-                # (with its own row) is what is recorded.
-                if not token.finish():
-                    out = None
-                    return None
-                if token.txdb is not None:
-                    txdb, token.txdb = token.txdb, None
-                    await _finish_commit(txdb)
-                return out
-            except BaseException:
+                audit_session, verified = await _session_binding(http_request, request.session_id)
+                await call_rules.after_evaluate(
+                    token.txdb or get_database(), request.tool_name, request.runtime_kind, audit_session,
+                    request.tool_input or {}, request.cwd, verified=verified, response=out, started=started,
+                    prepared=token.prepared)
+            except Exception as e:  # noqa: BLE001 - the answer stands
+                logger.warning("Call rule note skipped: %s", type(e).__name__)
+            # The final commit, unless the route abandoned it at its cap:
+            # then everything above is rolled back and the route's hold
+            # (with its own row) is what is recorded.
+            if not token.finish():
                 out = None
-                if isinstance(sys.exc_info()[1], _CommitAbandoned):
-                    return None
-                raise
-            finally:
-                if token.txdb is not None:
-                    txdb, token.txdb = token.txdb, None
-                    await _drop_commit(txdb)
+                return None
+            if token.txdb is not None:
+                txdb, token.txdb = token.txdb, None
+                await _finish_commit(txdb)
+            return out
+        except _CommitAbandoned:
+            out = None
+            return None
+        except BaseException:
+            # Cancellation included: the answer must not carry a result that
+            # was never committed. Always re-raised.
+            out = None
+            raise
+        finally:
+            if token.txdb is not None:
+                txdb, token.txdb = token.txdb, None
+                await _drop_commit(txdb)
     finally:
         if answer is not None and not answer.done():
             answer.set_result(out)
@@ -648,7 +651,7 @@ async def _drop_commit(txdb: _CommitDb) -> None:
         if txdb.gate.in_tx:
             await txdb.gate.run("execute", "ROLLBACK", None)
     except _CommitAbandoned:
-        pass
+        pass  # the route already rolled this transaction back
     except Exception:  # noqa: BLE001 - the connection is closed below
         txdb.gate.dead = True
     await _pool_or_close(txdb)
@@ -877,7 +880,7 @@ class _WorkerLoops:
             try:
                 loop.call_soon_threadsafe(loop.stop)
             except RuntimeError:
-                pass
+                pass  # the loop is already closed, so already stopped
         end = time.monotonic() + timeout
         for thread in threads:
             thread.join(max(0.0, end - time.monotonic()))
@@ -1768,7 +1771,7 @@ async def _decide_in_time(request, home, recent, app_port, memory_key):
         def remember(done) -> None:
             try:
                 paths = done.result()
-            except BaseException:  # noqa: BLE001 - nothing to remember
+            except Exception:  # noqa: BLE001 - a failed or cancelled decision: nothing to remember
                 return
             if paths:
                 loop.call_soon_threadsafe(_remember_downloads, memory_key, paths)

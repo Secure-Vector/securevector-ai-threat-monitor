@@ -262,7 +262,7 @@ def _warm_worker() -> None:
         # itself, so a worker ignores it (no KeyboardInterrupt traceback).
         signal.signal(signal.SIGINT, signal.SIG_IGN)
     except (ValueError, OSError, AttributeError):
-        pass
+        pass  # no SIGINT here: the app still stops its workers itself
     threading.Thread(target=_watch_parent, args=(os.getppid(),), name="sv-parent-watch", daemon=True).start()
     try:
         from securevector.core.egress import EgressPolicy

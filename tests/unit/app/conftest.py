@@ -1,6 +1,7 @@
 """Shared teardown for the app tests."""
 
 import asyncio
+import logging
 
 import pytest
 
@@ -29,7 +30,10 @@ def _close_databases_opened_by_the_test(monkeypatch):
             asyncio.run(asyncio.wait_for(db.disconnect(), 5.0))
         except Exception:  # noqa: BLE001 - best effort: stop its thread at least
             conn, db._connection = db._connection, None
+            # aiosqlite 0.22 renamed _stop_running() to stop().
+            stop = getattr(conn, "stop", None) or getattr(conn, "_stop_running", None)
             try:
-                conn._stop_running()
-            except Exception:  # noqa: BLE001
-                pass
+                if stop is not None:
+                    stop()
+            except Exception:  # noqa: BLE001 - best effort at teardown
+                logging.getLogger(__name__).debug("database thread not stopped", exc_info=True)

@@ -161,7 +161,40 @@ def has_glob(arg: str) -> bool:
     return False
 
 
-_VAR = re.compile(r"\$\{[^}]*\}|\$[A-Za-z_][A-Za-z0-9_]*")
+_NAME_START = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_")
+_NAME_CHARS = _NAME_START | frozenset("0123456789")
+
+
+def _vars_to_any(text: str) -> str:
+    """``text`` with each ``${...}`` and ``$NAME`` written as ``*``. One
+    forward scan: an unclosed ``${`` is left as it is, and once no ``}`` is
+    left none is searched for again, so the time grows with the length only."""
+    out = []
+    i, n = 0, len(text)
+    closed = True
+    while i < n:
+        ch = text[i]
+        if ch == "$" and i + 1 < n:
+            nxt = text[i + 1]
+            if nxt == "{" and closed:
+                j = text.find("}", i + 2)
+                if j >= 0:
+                    out.append("*")
+                    i = j + 1
+                    continue
+                closed = False
+            if nxt in _NAME_START:
+                j = i + 2
+                while j < n and text[j] in _NAME_CHARS:
+                    j += 1
+                out.append("*")
+                i = j
+                continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
 _BRACE_GROUP = re.compile(r"\{[^{}]*\}")
 _TEXT_LIMIT = 4096
 _PATTERN_LIMIT = 512
@@ -310,7 +343,7 @@ def literal_prefilter(patterns: Tuple[str, ...]) -> Optional["re.Pattern"]:
     for pattern in patterns:
         if not isinstance(pattern, str) or not pattern or len(pattern) > _PATTERN_LIMIT or "\\" in pattern:
             return None
-        p = _VAR.sub("*", expand_home(pattern, "~"))
+        p = _vars_to_any(expand_home(pattern, "~"))
         alts = brace_expand(p)
         if alts is None:
             flat = p
@@ -369,7 +402,7 @@ def glob_could_match(pattern: str, path: str) -> bool:
         return False
     if len(pattern) > _PATTERN_LIMIT or len(path) > _TEXT_LIMIT:
         return True
-    p = _VAR.sub("*", expand_home(pattern, "~"))
+    p = _vars_to_any(expand_home(pattern, "~"))
     q = expand_home(path, "~")
     alts = brace_expand(p)
     if alts is None:

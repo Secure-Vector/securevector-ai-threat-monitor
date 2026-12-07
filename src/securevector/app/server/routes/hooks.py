@@ -209,7 +209,6 @@ def _is_plugin_installed_via_cli() -> bool:
     which can mention the plugin name in warnings ("plugin not found: ...") even when
     it's uninstalled.
     """
-    import json
     config_path = OPENCLAW_DIR / "openclaw.json"
     if config_path.is_file():
         try:
@@ -223,7 +222,6 @@ def _is_plugin_installed_via_cli() -> bool:
 
 def _register_plugin_in_config(install_path: str) -> bool:
     """Register the plugin directly in openclaw.json when the CLI is unavailable."""
-    import json
     config_path = OPENCLAW_DIR / "openclaw.json"
     try:
         if config_path.is_file():
@@ -274,7 +272,6 @@ def _register_plugin_in_config(install_path: str) -> bool:
 
 def _ensure_in_allow_list() -> bool:
     """Ensure PLUGIN_NAME is present in plugins.allow — CLI sometimes omits it."""
-    import json
     config_path = OPENCLAW_DIR / "openclaw.json"
     if not config_path.is_file():
         return False
@@ -431,7 +428,6 @@ def _cleanup_stale_config_entry():
 
     Safety: backs up the file before writing and only touches keys we own.
     """
-    import json
     config_path = OPENCLAW_DIR / "openclaw.json"
     if not config_path.is_file():
         logger.debug(f"openclaw.json not found at {config_path}")
