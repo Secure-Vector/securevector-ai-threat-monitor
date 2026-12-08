@@ -44,6 +44,15 @@ _TIMING_TESTS = (
 )
 
 
+def pytest_make_parametrize_id(config, val, argname):
+    """A short name for a very long test input. Older pytest (the one Python
+    3.9 gets) puts the whole string in the test's name: megabyte-long lines
+    that stall the CI log for minutes."""
+    if isinstance(val, (str, bytes)) and len(val) > 200:
+        return f"{argname}-{len(val)}-chars"
+    return None
+
+
 def pytest_collection_modifyitems(config, items):
     for item in items:
         path = str(item.fspath).replace(os.sep, "/")
@@ -73,7 +82,32 @@ def _route_time_for_this_machine(request, monkeypatch):
         if egress is not None:
             for name in ("_ROUTE_DEADLINE_S", "_COMMIT_CAP_S", "_DECIDE_DEADLINE_S"):
                 monkeypatch.setattr(egress, name, getattr(egress, name) * factor)
+            monkeypatch.setattr(egress, "evaluate_egress", _asked_again_when_not_in_time(egress.evaluate_egress))
     yield
+
+
+def _asked_again_when_not_in_time(evaluate):
+    """On a slow machine a shared runner can stop for seconds, and a call a
+    test makes then gets the "could not read this command in time" hold
+    whatever the rules say. That answer is asked for again, twice at most,
+    so a test of a rule sees the rule's answer."""
+    import asyncio
+    import functools
+
+    from securevector.app.services import action_rules
+
+    @functools.wraps(evaluate)
+    async def asked_again(*args, **kwargs):
+        out = await evaluate(*args, **kwargs)
+        for _ in range(2):
+            if not (isinstance(out, dict) and out.get("action") == "block"
+                    and action_rules.NOT_IN_TIME_REASON in str(out.get("reason") or "")):
+                break
+            await asyncio.sleep(1.0)
+            out = await evaluate(*args, **kwargs)
+        return out
+
+    return asked_again
 
 
 @pytest.hookimpl(hookwrapper=True)

@@ -146,6 +146,7 @@ async def test_a_new_session_is_served_normally_when_the_new_half_is_free(db, mo
     assert out["action"] == "allow"
 
 
+@pytest.mark.fixed_route_time
 @pytest.mark.asyncio
 async def test_calls_past_the_queue_limit_are_held_at_once(db, monkeypatch):
     real = ar.decide
