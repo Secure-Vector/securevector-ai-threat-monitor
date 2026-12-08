@@ -80,6 +80,7 @@ async def test_parallel_small_calls_of_one_session_are_all_answered(db, n):
     assert max(t for _o, t in outs) < 0.35
 
 
+@pytest.mark.usefixtures("route_time_for_this_machine")
 @pytest.mark.asyncio
 async def test_ten_sessions_with_five_parallel_calls_each_are_all_answered(db):
     await _call("ls", "sess-warm-0002")

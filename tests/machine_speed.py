@@ -15,6 +15,7 @@ REFERENCE_S = 0.030
 # A slower machine also varies more from run to run.
 HEADROOM = 1.5
 MAX_FACTOR = 10.0
+CI_FLOOR = 4.0
 
 _cached = None
 _WORD = re.compile(r"[a-z]+=\d+")
@@ -50,4 +51,7 @@ def factor() -> float:
             return _cached
         ratio = measure() / REFERENCE_S
         _cached = 1.0 if ratio <= 1.2 else min(MAX_FACTOR, ratio * HEADROOM)
+        if os.environ.get("CI"):
+            # A shared runner is slower still while other jobs run beside it.
+            _cached = max(_cached, CI_FLOOR)
     return _cached

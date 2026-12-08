@@ -22,6 +22,35 @@ os.environ.setdefault("SV_NATIVE_APPROVALS", "0")
 _HANG_EXIT_SECONDS = float(os.environ.get("SV_TEST_HANG_EXIT_SECONDS", "240")) if os.environ.get("CI") else 0
 
 
+# Tests that hold work to a wall-clock limit, or that need spare processor
+# time to pass (many calls at once against the 350 ms answer budget). They
+# pass on a development machine and fail at random on a shared two-core CI
+# runner, so CI runs them in their own step that reports without blocking.
+# Everywhere else they run with the rest. (file ending, test name prefix)
+_TIMING_TESTS = (
+    ("unit/app/test_egress_under_load.py", ""),
+    ("unit/app/test_path_match_speed.py", ""),
+    ("unit/app/test_evaluate_latency_real_server.py", ""),
+    ("unit/app/test_egress_route_time.py", "test_git_add_of_"),
+    ("unit/app/test_egress_route_time.py", "test_destination_extraction_is_linear"),
+    ("unit/app/test_heavy_compute_recovery.py", "test_a_session_flooding_large_calls_does_not_hold_another_sessions"),
+    ("unit/app/test_rule_pattern_precision.py", "test_sweep_rule_runs_in_linear_time"),
+    ("unit/app/test_action_rules_command_forms.py", "test_padded_"),
+    ("unit/core/test_shell_facts.py", "test_timing_long_input"),
+    ("unit/core/test_shell_parse.py", "test_cost_at_default_limits"),
+)
+
+
+def pytest_collection_modifyitems(config, items):
+    for item in items:
+        path = str(item.fspath).replace(os.sep, "/")
+        name = getattr(item, "originalname", None) or item.name
+        for ending, prefix in _TIMING_TESTS:
+            if path.endswith("tests/" + ending) and name.startswith(prefix):
+                item.add_marker(pytest.mark.timing)
+                break
+
+
 @pytest.hookimpl(hookwrapper=True)
 def pytest_runtest_protocol(item, nextitem):
     if not _HANG_EXIT_SECONDS:

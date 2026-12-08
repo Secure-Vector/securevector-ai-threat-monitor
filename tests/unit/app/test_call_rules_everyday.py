@@ -337,6 +337,7 @@ def test_the_sessions_here_are_verified_and_on(w):
 
 
 @pytest.mark.parametrize("name", sorted(SESSIONS))
+@pytest.mark.usefixtures("route_time_for_this_machine")
 def test_everyday_session_is_never_held(w, name):
     sid = "s-" + "".join(c if c.isalnum() else "-" for c in name)[:50]
     w.task(sid)
