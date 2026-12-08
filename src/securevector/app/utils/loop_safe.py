@@ -72,3 +72,35 @@ class LoopSafeLock:
 
     async def __aexit__(self, *exc) -> None:
         self.release()
+
+
+class LazySemaphore:
+    """An ``asyncio.Semaphore`` made at first use, inside the running loop.
+
+    On Python 3.9 a semaphore binds to an event loop when it is created, so
+    one created when its module is imported has the wrong loop or none. For
+    use from one event loop, like the semaphore it wraps."""
+
+    __slots__ = ("_initial", "_sem")
+
+    def __init__(self, value: int = 1) -> None:
+        self._initial = value
+        self._sem = None
+
+    def _get(self) -> asyncio.Semaphore:
+        if self._sem is None:
+            self._sem = asyncio.Semaphore(self._initial)
+        return self._sem
+
+    @property
+    def _value(self) -> int:
+        return self._initial if self._sem is None else self._sem._value
+
+    def locked(self) -> bool:
+        return self._sem is not None and self._sem.locked()
+
+    async def __aenter__(self) -> None:
+        await self._get().acquire()
+
+    async def __aexit__(self, *exc) -> None:
+        self._get().release()

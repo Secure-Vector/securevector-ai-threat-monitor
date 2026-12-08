@@ -65,7 +65,6 @@ with a confirmation the person answers on this computer
 
 from __future__ import annotations
 
-import asyncio
 import ipaddress
 import logging
 import os
@@ -73,6 +72,8 @@ import struct
 import subprocess
 import sys
 from typing import Any, Iterable, Mapping, Optional
+
+from securevector.app.utils.loop_safe import LazySemaphore
 
 logger = logging.getLogger(__name__)
 
@@ -130,7 +131,7 @@ UNRECORDABLE = "Too many agent processes to check who is asking. Try again in a 
 OTHER_USER = 0
 
 # At most two lookups run at once; each spawns lsof or ps.
-_LOOKUPS = asyncio.Semaphore(2)
+_LOOKUPS = LazySemaphore(2)
 
 
 def _lsof_peer_pids(host: str, peer_port: int) -> Optional[set]:

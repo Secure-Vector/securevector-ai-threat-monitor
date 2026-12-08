@@ -17,6 +17,8 @@ from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException
 
+from securevector.app.utils.loop_safe import LoopSafeLock
+
 from ._plugin_guard import require_local_origin
 
 logger = logging.getLogger(__name__)
@@ -24,7 +26,7 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/hooks", tags=["Hooks"])
 
 # One update run at a time: a second click while one runs gets a 409.
-_UPDATE_LOCK = asyncio.Lock()
+_UPDATE_LOCK = LoopSafeLock()
 
 # (runtime id, module under securevector.app.server.routes)
 HARNESSES: list[tuple[str, str]] = [
