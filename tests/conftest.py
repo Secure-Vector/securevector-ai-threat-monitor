@@ -36,6 +36,7 @@ _TIMING_TESTS = (
     ("unit/app/test_egress_route_time.py", "test_200k_"),
     ("unit/app/test_heavy_compute_recovery.py", "test_a_session_flooding_large_calls_does_not_hold_another_sessions"),
     ("unit/app/test_rule_pattern_precision.py", "test_sweep_rule_runs_in_linear_time"),
+    ("unit/app/test_rule_pattern_precision.py", "test_both_rules_run_in_linear_time"),
     ("unit/app/test_action_rules_command_forms.py", "test_padded_"),
     ("unit/app/test_call_rules_review2.py", "test_value_store_bounds_and_cost"),
     ("unit/core/test_shell_facts.py", "test_timing_"),
@@ -104,7 +105,31 @@ def _asked_again_when_not_in_time(evaluate):
                     and action_rules.NOT_IN_TIME_REASON in str(out.get("reason") or "")):
                 break
             await asyncio.sleep(1.0)
-            out = await evaluate(*args, **kwargs)
+            # Where the evaluation is when it has used most of its time:
+            # every thread's stack, shown with the test if it fails.
+            import faulthandler
+            import sys
+
+            from securevector.app.server.routes import egress
+
+            print("not in time:", {k: str(v)[:160] for k, v in out.items()},
+                  "decision slots free:", egress._decide_slots_free(), file=sys.stderr, flush=True)
+            import threading
+
+            def dump(err=sys.stderr) -> None:
+                try:
+                    faulthandler.dump_traceback(file=err, all_threads=True)
+                except Exception:  # noqa: BLE001 - a diagnostic only
+                    pass
+
+            # A timer of its own: pytest's hang report uses faulthandler's.
+            timer = threading.Timer(egress._ROUTE_DEADLINE_S * 0.8, dump)
+            timer.daemon = True
+            timer.start()
+            try:
+                out = await evaluate(*args, **kwargs)
+            finally:
+                timer.cancel()
         return out
 
     return asked_again
