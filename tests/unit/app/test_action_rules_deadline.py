@@ -27,6 +27,9 @@ RT = "claude-code"
 SLOW = "sleep-forever-marker"
 IN_TIME = "SecureVector could not read this command in time."
 
+# These test the route's time limits themselves: the limits stay as shipped.
+pytestmark = pytest.mark.fixed_route_time
+
 
 @pytest_asyncio.fixture
 async def db(tmp_path, monkeypatch):

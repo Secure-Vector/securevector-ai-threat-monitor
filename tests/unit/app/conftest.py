@@ -58,16 +58,7 @@ def _close_databases_opened_by_the_test(monkeypatch):
 
 
 @pytest.fixture
-def route_time_for_this_machine(monkeypatch):
-    """The evaluate route answers within fixed time limits and holds a call
-    that passes them. Tests that expect everyday calls to be allowed were
-    measured on a development laptop; on a slower machine the same limits
-    are stretched by how much slower it is, so the test still checks the
-    route and not the runner. Unchanged on a machine as fast as that one."""
-    factor = machine_speed.factor()
-    if factor > 1.0:
-        from securevector.app.server.routes import egress
-
-        for name in ("_ROUTE_DEADLINE_S", "_COMMIT_CAP_S", "_DECIDE_DEADLINE_S"):
-            monkeypatch.setattr(egress, name, getattr(egress, name) * factor)
-    yield factor
+def route_time_for_this_machine():
+    """Kept for the tests that name it: every test now gets the route's time
+    limits stretched on a slow machine (tests/conftest.py)."""
+    yield machine_speed.factor()

@@ -34,6 +34,9 @@ from securevector.app.services import prompt_ports, response_rungs, terminal_hol
 
 RT = "claude-code"
 
+# These test the route's time limits themselves: the limits stay as shipped.
+pytestmark = pytest.mark.fixed_route_time
+
 
 # --------------------------------------------------------------- 1. memory
 

@@ -32,6 +32,9 @@ from securevector.app.services import call_rules, policy_check, response_rungs
 RT = "claude-code"
 HELD_CALL = {"command": "rm -rf /opt/app"}
 
+# These test the route's time limits themselves: the limits stay as shipped.
+pytestmark = pytest.mark.fixed_route_time
+
 
 @pytest_asyncio.fixture
 async def db(tmp_path, monkeypatch):

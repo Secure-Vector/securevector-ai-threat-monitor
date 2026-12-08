@@ -220,6 +220,7 @@ async def test_a_large_call_does_not_slow_small_calls_down(db):
     assert times[len(times) // 2] < 0.03, [round(t * 1e3, 1) for t in times[::8]]
 
 
+@pytest.mark.fixed_route_time
 @pytest.mark.asyncio
 async def test_a_late_evaluation_does_not_keep_its_sessions_turn(db, monkeypatch):
     # A call answered with the not-in-time hold cannot commit any more, so

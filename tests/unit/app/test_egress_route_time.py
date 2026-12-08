@@ -169,6 +169,7 @@ ALLOWED_200K = [
 ]
 
 
+@pytest.mark.fixed_route_time
 @pytest.mark.asyncio
 @pytest.mark.parametrize("cmd", ALLOWED_200K, ids=["urls", "assignments", "git_urls"])
 async def test_200k_commands_the_outbound_rules_read_are_answered_in_time(db, cmd):
@@ -185,6 +186,7 @@ async def test_200k_commands_the_outbound_rules_read_are_answered_in_time(db, cm
     assert best < 0.38, round(best, 3)
 
 
+@pytest.mark.fixed_route_time
 def test_the_route_budget_fits_the_plugin_limit():
     # Guard plugins allow a call the app has not answered in 400 ms: the
     # compute deadline plus the commit cap must stay within 350 ms.

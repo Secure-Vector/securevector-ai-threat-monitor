@@ -33,10 +33,13 @@ _TIMING_TESTS = (
     ("unit/app/test_evaluate_latency_real_server.py", ""),
     ("unit/app/test_egress_route_time.py", "test_git_add_of_"),
     ("unit/app/test_egress_route_time.py", "test_destination_extraction_is_linear"),
+    ("unit/app/test_egress_route_time.py", "test_200k_commands_"),
     ("unit/app/test_heavy_compute_recovery.py", "test_a_session_flooding_large_calls_does_not_hold_another_sessions"),
     ("unit/app/test_rule_pattern_precision.py", "test_sweep_rule_runs_in_linear_time"),
     ("unit/app/test_action_rules_command_forms.py", "test_padded_"),
-    ("unit/core/test_shell_facts.py", "test_timing_long_input"),
+    ("unit/app/test_call_rules_review2.py", "test_value_store_bounds_and_cost"),
+    ("unit/core/test_shell_facts.py", "test_timing_"),
+    ("unit/core/test_shell_parse.py", "test_timing_"),
     ("unit/core/test_shell_parse.py", "test_cost_at_default_limits"),
 )
 
@@ -49,6 +52,28 @@ def pytest_collection_modifyitems(config, items):
             if path.endswith("tests/" + ending) and name.startswith(prefix):
                 item.add_marker(pytest.mark.timing)
                 break
+
+
+@pytest.fixture(autouse=True)
+def _route_time_for_this_machine(request, monkeypatch):
+    """The evaluate route answers within fixed time limits and holds a call
+    that passes them. On a machine slower than the one those limits were
+    measured on, every test gets them stretched by how much slower it is, so
+    a test of a rule is not failed by the runner. Nothing changes on a
+    machine as fast as that one. A test of the limits themselves sets its
+    own values, or opts out with the ``fixed_route_time`` marker."""
+    from tests import machine_speed
+
+    factor = machine_speed.factor()
+    if factor > 1.0 and request.node.get_closest_marker("fixed_route_time") is None:
+        try:
+            from securevector.app.server.routes import egress
+        except Exception:  # noqa: BLE001 - the app extras are not installed
+            egress = None
+        if egress is not None:
+            for name in ("_ROUTE_DEADLINE_S", "_COMMIT_CAP_S", "_DECIDE_DEADLINE_S"):
+                monkeypatch.setattr(egress, name, getattr(egress, name) * factor)
+    yield
 
 
 @pytest.hookimpl(hookwrapper=True)
