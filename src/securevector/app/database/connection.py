@@ -43,6 +43,22 @@ def _restrict_to_owner(db_path: Path) -> None:
             logger.warning("Could not restrict %s to its owner: %s", path, exc)
 
 
+def _worker_alive(connection) -> bool:
+    """Whether the connection's worker thread is still running.
+
+    The library keeps the thread on ``_thread`` in newer versions and is
+    itself the thread in older ones. Anything that cannot be read counts
+    as alive, so an unknown layout never forces a reconnect."""
+    thread = getattr(connection, "_thread", connection)
+    is_alive = getattr(thread, "is_alive", None)
+    if not callable(is_alive):
+        return True
+    try:
+        return bool(is_alive())
+    except Exception:  # noqa: BLE001 - unknown layout: treat as alive
+        return True
+
+
 class DatabaseConnection:
     """
     Async SQLite database connection manager.
@@ -87,6 +103,13 @@ class DatabaseConnection:
         if self._lock is None:
             self._lock = LoopSafeLock()
         async with self._lock:
+            if self._connection is not None and not _worker_alive(self._connection):
+                # The connection's worker thread has ended (for example an
+                # answer could not be handed back to an event loop that was
+                # already closed). Calls on it would wait for ever, so it is
+                # dropped and a new connection is opened below.
+                logger.warning("Database worker thread has ended; reconnecting")
+                self._connection = None
             if self._connection is None:
                 logger.info(f"Connecting to database: {self.db_path}")
                 self._connection = await aiosqlite.connect(
@@ -135,7 +158,9 @@ class DatabaseConnection:
         async with self._lock:
             if self._connection is not None:
                 logger.info("Closing database connection")
-                await self._connection.close()
+                if _worker_alive(self._connection):
+                    await self._connection.close()
+                # A connection whose worker has ended cannot answer a close.
                 self._connection = None
 
     async def is_connected(self) -> bool:

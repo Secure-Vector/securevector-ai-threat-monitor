@@ -16,7 +16,14 @@ _LEFT: dict = {}
 
 
 def _db_threads() -> int:
-    return sum(1 for t in threading.enumerate() if type(t).__module__ == "aiosqlite.core")
+    # Older versions of the library subclass Thread; newer ones start a plain
+    # thread whose target function lives in the library.
+    def _is_db_thread(t) -> bool:
+        if type(t).__module__ == "aiosqlite.core":
+            return True
+        return getattr(getattr(t, "_target", None), "__module__", "") == "aiosqlite.core"
+
+    return sum(1 for t in threading.enumerate() if _is_db_thread(t))
 
 
 def test_a_helper_leaves_its_database_open(tmp_path):
