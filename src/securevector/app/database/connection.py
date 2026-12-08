@@ -7,11 +7,12 @@ Provides:
 - Database initialization and health checks
 """
 
+import asyncio
 import logging
 import os
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import AsyncGenerator, Optional
+from typing import AsyncGenerator, Awaitable, Callable, Optional, TypeVar
 
 import aiosqlite
 
@@ -19,6 +20,11 @@ from securevector.app.utils.loop_safe import LoopSafeLock
 from securevector.app.utils.platform import get_database_path
 
 logger = logging.getLogger(__name__)
+
+T = TypeVar("T")
+
+# How often a waiting call looks at whether the worker thread is still there.
+_WORKER_CHECK_S = 0.25
 
 
 def _restrict_to_owner(db_path: Path) -> None:
@@ -208,6 +214,31 @@ class DatabaseConnection:
                         logger.warning("Rollback after a failed transaction failed: %s", rollback_exc)
                 raise
 
+    async def _call(self, op: Callable[[aiosqlite.Connection], Awaitable[T]]) -> T:
+        """Run one operation on the connection and return its answer.
+
+        The worker thread can end while this call is already queued behind
+        the job that ended it; the call would then never be answered. So the
+        wait looks at the worker now and then. A call the worker never
+        reached did not run, so it is run once more on a new connection."""
+        for attempt in (0, 1):
+            conn = await self.connect()
+            task = asyncio.ensure_future(op(conn))
+            try:
+                while True:
+                    done, _ = await asyncio.wait({task}, timeout=_WORKER_CHECK_S)
+                    if done:
+                        return task.result()
+                    if not _worker_alive(conn):
+                        break
+            except BaseException:
+                task.cancel()
+                raise
+            task.cancel()
+            if attempt == 0:
+                logger.warning("Database worker thread ended during a call; running it again")
+        raise RuntimeError("Database worker thread ended during a call")
+
     async def execute(
         self, sql: str, parameters: tuple = ()
     ) -> aiosqlite.Cursor:
@@ -221,8 +252,7 @@ class DatabaseConnection:
         Returns:
             Cursor with results.
         """
-        conn = await self.connect()
-        return await conn.execute(sql, parameters)
+        return await self._call(lambda conn: conn.execute(sql, parameters))
 
     async def execute_many(
         self, sql: str, parameters: list[tuple]
@@ -237,8 +267,7 @@ class DatabaseConnection:
         Returns:
             Cursor with results.
         """
-        conn = await self.connect()
-        return await conn.executemany(sql, parameters)
+        return await self._call(lambda conn: conn.executemany(sql, parameters))
 
     async def fetch_one(
         self, sql: str, parameters: tuple = ()
@@ -253,14 +282,17 @@ class DatabaseConnection:
         Returns:
             Single row or None if no results.
         """
-        cursor = await self.execute(sql, parameters)
-        try:
-            return await cursor.fetchone()
-        finally:
-            # Closed here, not left to garbage collection: an open read
-            # statement makes a later DROP or ALTER on this connection fail
-            # with "database table is locked".
-            await cursor.close()
+        async def read(conn):
+            cursor = await conn.execute(sql, parameters)
+            try:
+                return await cursor.fetchone()
+            finally:
+                # Closed here, not left to garbage collection: an open read
+                # statement makes a later DROP or ALTER on this connection
+                # fail with "database table is locked".
+                await cursor.close()
+
+        return await self._call(read)
 
     async def fetch_all(
         self, sql: str, parameters: tuple = ()
@@ -275,11 +307,14 @@ class DatabaseConnection:
         Returns:
             List of rows.
         """
-        cursor = await self.execute(sql, parameters)
-        try:
-            return await cursor.fetchall()
-        finally:
-            await cursor.close()
+        async def read(conn):
+            cursor = await conn.execute(sql, parameters)
+            try:
+                return await cursor.fetchall()
+            finally:
+                await cursor.close()
+
+        return await self._call(read)
 
     async def health_check(self) -> dict:
         """

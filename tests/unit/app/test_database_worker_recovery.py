@@ -53,3 +53,40 @@ async def test_disconnect_after_the_worker_died_returns(tmp_path):
 
     await asyncio.wait_for(db.disconnect(), 3.0)
     assert db._connection is None
+
+
+def _kill_worker_after_the_next_call_is_queued(conn):
+    """Hold the worker on one job, queue the job that ends it behind that,
+    and return the release. A call queued after this sits behind both, so
+    the worker ends while that call is already waiting for its answer."""
+    import threading
+
+    queue = getattr(conn, "_tx", None)
+    if queue is None or not hasattr(queue, "put_nowait"):
+        pytest.skip("this version of the connection library has no worker queue to end")
+    gate = threading.Event()
+    dead = asyncio.new_event_loop()
+    future = dead.create_future()
+    dead.close()
+    queue.put_nowait((None, lambda: gate.wait(5.0)))
+    queue.put_nowait((future, lambda: 1))
+    return gate
+
+
+@pytest.mark.asyncio
+async def test_a_call_already_waiting_when_the_worker_dies_is_answered(tmp_path):
+    db = DatabaseConnection(tmp_path / "t.db")
+    await db.execute("CREATE TABLE t (n INTEGER)")
+    await db.execute("INSERT INTO t (n) VALUES (7)")
+    conn = db._connection
+    gate = _kill_worker_after_the_next_call_is_queued(conn)
+
+    call = asyncio.ensure_future(db.fetch_all("SELECT n FROM t"))
+    await asyncio.sleep(0.1)  # the call is queued behind the two jobs
+    gate.set()
+    rows = await asyncio.wait_for(call, 5.0)
+    assert [r["n"] for r in rows] == [7]
+    if getattr(conn, "_thread", conn).is_alive():
+        pytest.skip("this version of the connection library survives a closed loop")
+
+    await asyncio.wait_for(db.disconnect(), 3.0)
