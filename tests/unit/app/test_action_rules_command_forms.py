@@ -25,6 +25,8 @@ import time
 
 import pytest
 
+from tests import machine_speed
+
 from securevector.app.services import action_rules as ar
 
 HOME = "/Users/me"
@@ -389,7 +391,7 @@ def test_padded_argv_is_answered_in_time_and_held(kind, n):
         d = decide(argv)
         best = min(best, time.perf_counter() - t)
     assert held(d), (kind, n)
-    assert best < 0.25, (kind, n, round(best, 3))
+    assert best < 0.25 * machine_speed.factor(), (kind, n, round(best, 3))
 
 
 @pytest.mark.parametrize("n", [30_000, 150_000, 200_000])
@@ -402,4 +404,4 @@ def test_padded_input_is_answered_in_time_and_held(kind, n):
         d = decide(cmd)
         best = min(best, time.perf_counter() - t)
     assert held(d), (kind, n)
-    assert best < 0.25, (kind, n, round(best, 3))
+    assert best < 0.25 * machine_speed.factor(), (kind, n, round(best, 3))

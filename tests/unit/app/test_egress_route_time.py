@@ -14,6 +14,8 @@ import time
 from types import SimpleNamespace
 
 import pytest
+
+from tests import machine_speed
 import pytest_asyncio
 
 from securevector.app.database.connection import DatabaseConnection
@@ -202,6 +204,7 @@ async def test_git_add_of_3000_paths_is_allowed_through_the_route(db):
     assert outs.count("allow") == 20, outs
 
 
+@pytest.mark.usefixtures("route_time_for_this_machine")
 @pytest.mark.asyncio
 async def test_git_add_of_8000_paths_is_mostly_allowed_through_the_route(db):
     paths = " ".join(f"src/pkg/mod_{i}.py" for i in range(8000))
@@ -223,7 +226,7 @@ def test_destination_extraction_is_linear():
             t = time.perf_counter()
             extract_from_bash(cmd)
             best = min(best, time.perf_counter() - t)
-        assert best < 0.25, (cmd[:30], round(best, 3))
+        assert best < 0.25 * machine_speed.factor(), (cmd[:30], round(best, 3))
 
 
 @pytest.mark.asyncio

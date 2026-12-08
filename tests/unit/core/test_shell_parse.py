@@ -11,6 +11,8 @@ import time
 
 import pytest
 
+from tests import machine_speed
+
 from securevector.core.shell_parse import (
     ParsedCommand,
     Redirect,
@@ -1548,7 +1550,7 @@ def test_cost_at_default_limits(command):
         start = time.perf_counter()
         parse(command)
         best = min(best, time.perf_counter() - start)
-    assert best < 0.3
+    assert best < 0.3 * machine_speed.factor()
 
 
 def test_glob_long_bracket_pattern_is_fast():

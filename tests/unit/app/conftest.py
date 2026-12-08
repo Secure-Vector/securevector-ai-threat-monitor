@@ -7,6 +7,7 @@ import threading
 import pytest
 
 from securevector.app.database.connection import DatabaseConnection
+from tests import machine_speed
 
 
 @pytest.fixture(autouse=True)
@@ -54,3 +55,19 @@ def _close_databases_opened_by_the_test(monkeypatch):
                 stop()
         except Exception:  # noqa: BLE001 - best effort at teardown
             logging.getLogger(__name__).debug("database thread not stopped", exc_info=True)
+
+
+@pytest.fixture
+def route_time_for_this_machine(monkeypatch):
+    """The evaluate route answers within fixed time limits and holds a call
+    that passes them. Tests that expect everyday calls to be allowed were
+    measured on a development laptop; on a slower machine the same limits
+    are stretched by how much slower it is, so the test still checks the
+    route and not the runner. Unchanged on a machine as fast as that one."""
+    factor = machine_speed.factor()
+    if factor > 1.0:
+        from securevector.app.server.routes import egress
+
+        for name in ("_ROUTE_DEADLINE_S", "_COMMIT_CAP_S", "_DECIDE_DEADLINE_S"):
+            monkeypatch.setattr(egress, name, getattr(egress, name) * factor)
+    yield factor

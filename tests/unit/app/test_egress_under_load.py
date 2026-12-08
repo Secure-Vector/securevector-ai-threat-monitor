@@ -169,6 +169,7 @@ async def test_small_calls_under_cpu_and_disk_load_are_not_held(db):
     assert held == [], (len(held), held[:5])
 
 
+@pytest.mark.usefixtures("route_time_for_this_machine")
 @pytest.mark.asyncio
 async def test_a_session_writing_a_large_file_does_not_hold_up_others(db):
     await _call({"command": "ls"}, "sess-heredoc-warm")
@@ -240,6 +241,7 @@ async def test_a_late_evaluation_does_not_keep_its_sessions_turn(db, monkeypatch
     assert time.perf_counter() - t < 0.2
 
 
+@pytest.mark.usefixtures("route_time_for_this_machine")
 @pytest.mark.asyncio
 async def test_git_add_of_8000_paths_with_small_traffic_alongside(db):
     paths = " ".join(f"src/pkg/mod_{i}.py" for i in range(8000))

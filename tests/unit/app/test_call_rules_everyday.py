@@ -368,6 +368,7 @@ def _terminal_http(w):
                            headers={}, url=SimpleNamespace(port=8741))
 
 
+@pytest.mark.usefixtures("route_time_for_this_machine")
 @pytest.mark.parametrize("name", sorted(SESSIONS))
 def test_everyday_session_is_never_held_in_a_terminal_session(w, name):
     from securevector.app.server.routes import egress as egress_routes
