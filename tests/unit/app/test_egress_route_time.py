@@ -137,6 +137,7 @@ async def test_small_call_is_answered_while_large_calls_are_in_flight(db):
     assert all(o["rule_id"] == ar.R_UNREADABLE for o in outs)
 
 
+@pytest.mark.fixed_route_time
 @pytest.mark.asyncio
 async def test_200k_shapes_are_answered_in_time(db):
     await _call({"command": "ls"})

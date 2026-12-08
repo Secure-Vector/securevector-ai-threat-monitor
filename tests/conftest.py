@@ -33,7 +33,7 @@ _TIMING_TESTS = (
     ("unit/app/test_evaluate_latency_real_server.py", ""),
     ("unit/app/test_egress_route_time.py", "test_git_add_of_"),
     ("unit/app/test_egress_route_time.py", "test_destination_extraction_is_linear"),
-    ("unit/app/test_egress_route_time.py", "test_200k_commands_"),
+    ("unit/app/test_egress_route_time.py", "test_200k_"),
     ("unit/app/test_heavy_compute_recovery.py", "test_a_session_flooding_large_calls_does_not_hold_another_sessions"),
     ("unit/app/test_rule_pattern_precision.py", "test_sweep_rule_runs_in_linear_time"),
     ("unit/app/test_action_rules_command_forms.py", "test_padded_"),

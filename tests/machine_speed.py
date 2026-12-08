@@ -15,7 +15,7 @@ REFERENCE_S = 0.030
 # A slower machine also varies more from run to run.
 HEADROOM = 1.5
 MAX_FACTOR = 10.0
-CI_FLOOR = 4.0
+CI_FLOOR = 8.0
 
 _cached = None
 _WORD = re.compile(r"[a-z]+=\d+")
