@@ -641,6 +641,37 @@ async def test_refresh_is_cached_and_skipped_while_running(tmp_path, monkeypatch
     assert (await m.refresh_worktree(task["id"]))["worktree_dirty"] == 2
 
 
+@pytest.mark.asyncio
+async def test_a_refresh_that_overlaps_the_exit_check_does_not_undo_kept(tmp_path):
+    """A count refresh reads the row, then the exit check marks the worktree
+    kept, then the refresh writes. The refresh writes counts only: it used
+    to write the state it had read, which put "active" back for good."""
+    repo = _repo(tmp_path / "proj")
+    m = await _manager(tmp_path)
+    task = await _spawn_wt(m, repo)
+    tid = task["id"]
+    m.host.exit(tid, 0)
+    await _until_state(m, tid, "kept")
+    # The moment before the exit check has written: ended, still "active".
+    await m.store.set_worktree_state(tid, "active")
+    m._wt_refreshed.pop(tid, None)
+    real_busy = m._worktree_busy
+    calls = []
+
+    async def busy(row):
+        calls.append(row)
+        if len(calls) == 2:  # after the refresh has read the row again
+            await m.store.set_worktree_state(tid, "kept", dirty=0, commits=0)
+        return await real_busy(row)
+
+    m._worktree_busy = busy
+    (Path(task["run_dir"]) / "x.txt").write_text("x")
+    row = await m.refresh_worktree(tid)
+    assert len(calls) == 2
+    assert row["worktree_state"] == "kept"
+    assert row["worktree_dirty"] == 1
+
+
 def test_counts_never_enter_a_submodule(tmp_path):
     sub_src = _repo(tmp_path / "subsrc")
     repo = _repo(tmp_path / "proj")

@@ -1981,9 +1981,9 @@ class TerminalManager:
         current = await self.store.get_task(task_id)
         if current is None or self._worktree_gone(current) or await self._worktree_busy(current):
             return current
-        await self.store.set_worktree_state(
-            task_id, current.get("worktree_state") or worktrees.KEPT, dirty=found["dirty"], commits=found["commits"]
-        )
+        # Counts only: the exit check may mark the worktree kept between the
+        # read above and this write, and the state read there would undo it.
+        await self.store.set_worktree_counts(task_id, dirty=found["dirty"], commits=found["commits"])
         return await self.store.get_task(task_id)
 
     async def worktree_removal_check(self, task_id: str, *, confirm: bool,
