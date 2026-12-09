@@ -372,12 +372,12 @@ class TerminalManager:
         handle, self._heartbeat = self._heartbeat, None
         if handle is None or handle.done():
             return
-        handle.cancel()
-        try:
-            await handle
-        except asyncio.CancelledError:
-            # the task was cancelled during shutdown; nothing left to do
-            pass
+        # Cancelled again until it has ended: before Python 3.12 a cancel
+        # that arrives while a timed wait is finishing can be lost, and one
+        # cancel followed by a plain wait would then never return.
+        while not handle.done():
+            handle.cancel()
+            await asyncio.wait({handle}, timeout=0.25)
 
     async def _heartbeat_loop(self, period: float) -> None:
         """Re-announce every task this process is running, once per period.
