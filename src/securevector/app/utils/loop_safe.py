@@ -64,6 +64,21 @@ class LoopSafeLock:
         if local is not None:
             local.release()
 
+    def release_from_thread(self, loop) -> None:
+        """Release from a thread other than the one running ``loop`` (the
+        loop that acquired). Waiters on every other loop can take the lock
+        at once; the acquiring loop's own queue is released on that loop.
+        If that loop never runs again, only its own queue stays closed, and
+        nothing else waits there."""
+        local, self._held_by = self._held_by, None
+        self._lock.release()
+        if local is None:
+            return
+        try:
+            loop.call_soon_threadsafe(local.release)
+        except RuntimeError:       # that loop is closed
+            local.release()
+
     def locked(self) -> bool:
         return self._lock.locked()
 

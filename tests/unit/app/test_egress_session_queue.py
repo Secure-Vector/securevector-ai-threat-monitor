@@ -166,3 +166,26 @@ async def test_calls_past_the_queue_limit_are_held_at_once(db, monkeypatch):
     assert out["decision"] == "hold" and out["rule_id"] == ar.R_UNREADABLE
     assert elapsed < 0.05
     await asyncio.gather(first, *waiting)
+
+
+def test_a_turn_is_released_when_the_loop_that_took_it_no_longer_runs():
+    """The turn is ended from the worker thread. The loop that took the turn
+    may have stopped by then without being closed (a caller that ran the
+    route to completion): the release must not wait for that loop, or the
+    session's next call waits its whole deadline and is held."""
+    from securevector.app.server.routes import egress
+
+    queue = egress._SessionQueue()
+    took = asyncio.new_event_loop()
+    try:
+        took.run_until_complete(queue.lock.acquire())
+        # `took` is not running any more, and not closed.
+        queue.release_from_any_thread(took)
+
+        async def next_call():
+            await asyncio.wait_for(queue.lock.acquire(), 1.0)
+            queue.lock.release()
+
+        asyncio.run(next_call())
+    finally:
+        took.close()

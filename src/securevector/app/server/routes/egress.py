@@ -754,11 +754,11 @@ class _SessionQueue:
             self.waiting -= 1
 
     def release_from_any_thread(self, loop) -> None:
-        """End the turn from the worker thread: on the loop that took it."""
-        try:
-            loop.call_soon_threadsafe(self.lock.release)
-        except RuntimeError:       # that loop is gone (tests): release here
-            self.lock.release()
+        """End the turn from the worker thread. It does not wait for the
+        loop that took it: that loop may have stopped (a caller that ran the
+        route to completion), and the session's next call would then wait
+        its whole deadline and be held."""
+        self.lock.release_from_thread(loop)
 
 
 _SESSION_QUEUES: dict = {}
