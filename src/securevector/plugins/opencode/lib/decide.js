@@ -85,6 +85,41 @@ function brand(reason) {
     : `${REASON_PREFIX}: ${reason}`;
 }
 
+/**
+ * Tools the app's action and sequence rules judge: the shell and the file
+ * tools (OpenCode's names), decided on the command or the path. Sent to the
+ * same evaluate check as network-capable tools, with the working folder.
+ */
+const ACTION_CHECKED = new Set(['bash', 'read', 'write', 'edit', 'patch', 'multiedit']);
+
+// A file write's content is not needed to judge its path; past this size only
+// the path is sent, so a large write adds no upload to the decision.
+const EVALUATE_INPUT_MAX_CHARS = 64 * 1024;
+const PATH_KEYS = ['filePath', 'file_path', 'path'];
+
+function needsEvaluate(toolName) {
+  return isNetworkCapable(toolName) || ACTION_CHECKED.has(String(toolName || '').toLowerCase());
+}
+
+function isInputTrimmed(toolName, toolInput) {
+  const input = toolInput && typeof toolInput === 'object' ? toolInput : {};
+  if (String(toolName || '').toLowerCase() === 'bash') return false;
+  let size = 0;
+  try { size = JSON.stringify(input).length; } catch { size = Infinity; }
+  return size > EVALUATE_INPUT_MAX_CHARS;
+}
+
+function evaluateInput(toolName, toolInput) {
+  const input = toolInput && typeof toolInput === 'object' ? toolInput : {};
+  if (String(toolName || '').toLowerCase() === 'bash') return input;
+  let size = 0;
+  try { size = JSON.stringify(input).length; } catch { size = Infinity; }
+  if (size <= EVALUATE_INPUT_MAX_CHARS) return input;
+  const out = {};
+  for (const k of PATH_KEYS) if (typeof input[k] === 'string') out[k] = input[k];
+  return out;
+}
+
 function isNetworkCapable(toolName) {
   const n = String(toolName || '').toLowerCase();
   // A remote MCP server is an egress proxy: only its endpoint is observable
@@ -139,21 +174,28 @@ function decideFromOverrides(candidates, overrides, sessionId = null) {
  * Second gate: does this call's network destination violate egress policy?
  * Fail-open on every error path, consistent with the fail-open invariant.
  */
-async function decideEgress(toolName, toolInput, baseUrl, sessionId) {
-  if (!isNetworkCapable(toolName)) return ALLOW;
+async function decideEgress(toolName, toolInput, baseUrl, sessionId, cwd = null) {
+  if (!needsEvaluate(toolName)) return ALLOW;
   try {
-    const result = await evaluateEgress(baseUrl, {
+    const body = {
       tool_name: toolName,
-      tool_input: toolInput || {},
+      tool_input: evaluateInput(toolName, toolInput),
       runtime_kind: RUNTIME_KIND,
       session_id: sessionId,
-    });
+    };
+    if (isInputTrimmed(toolName, toolInput)) body.input_trimmed = true;
+    if (typeof cwd === 'string' && cwd) body.cwd = cwd;
+    const result = await evaluateEgress(baseUrl, body);
     if (!result || result.action !== 'block') return ALLOW;
     const top = Array.isArray(result.verdicts)
       ? result.verdicts.find((v) => v && v.action === 'block')
       : null;
     let reason = (top && top.reason) || result.reason || 'Blocked by egress policy';
-    if (top && top.remediation) reason += ` ${top.remediation}`;
+    if ((result.decision === 'stop' || result.decision === 'hold') && typeof result.title === 'string') {
+      // An action or sequence rule: the title and reason, then how to allow it.
+      const how = typeof result.how_to_allow === 'string' ? result.how_to_allow : (top && top.remediation) || '';
+      reason = `${result.title}: ${(top && top.reason) || ''}`.trim() + (how ? `\n${how}` : '');
+    } else if (top && top.remediation) reason += ` ${top.remediation}`;
     return {
       decision: 'deny',
       reason,
@@ -174,7 +216,7 @@ async function decideEgress(toolName, toolInput, baseUrl, sessionId) {
  * `fetchSyncedOverrides` fails open (returns {} on any network error /
  * timeout / non-2xx), so a down app yields ALLOW here rather than throwing.
  */
-async function decide(toolName, baseUrl, sessionId = null, toolInput = null) {
+async function decide(toolName, baseUrl, sessionId = null, toolInput = null, cwd = null) {
   const candidates = normalize(toolName);
   // Tool-permission rules key off the tool NAME. Egress rules key off the
   // DESTINATION, so a tool with no name-based rule can still be denied for
@@ -186,7 +228,7 @@ async function decide(toolName, baseUrl, sessionId = null, toolInput = null) {
     // add latency and a duplicate audit row for a call that never happens.
     if (decision.decision !== 'allow') return decision;
   }
-  return decideEgress(toolName, toolInput, baseUrl, sessionId);
+  return decideEgress(toolName, toolInput, baseUrl, sessionId, cwd);
 }
 
 /** Map a decision to the audit-row `action`. */
@@ -341,6 +383,7 @@ function extractPromptText(output) {
 
 
 export {
+  ACTION_CHECKED,
   ALLOW,
   ARGS_PREVIEW_LIMIT,
   DEFAULT_BASE_URL,
@@ -362,10 +405,12 @@ export {
   decideFromOverrides,
   decisionToAuditAction,
   effectToAction,
+  evaluateInput,
   extractPromptText,
   extractScanText,
   extractScanTextFromResponse,
   isNetworkCapable,
+  needsEvaluate,
   pickMatch,
   redact,
   requestIdFor,

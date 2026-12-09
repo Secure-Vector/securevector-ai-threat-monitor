@@ -15,7 +15,9 @@
  *
  * Hook wiring (all names verified against the exported `Hooks` interface in
  * @opencode-ai/plugin @ 1.18.23):
- *   tool.execute.before  → enforcement. Deny = throw.
+ *   tool.execute.before  → enforcement (shell, file and network tools ask the
+ *                          app's evaluate route with the working folder).
+ *                          Deny = throw.
  *   tool.execute.after   → tamper-evident audit row + tool-RESPONSE scan.
  *   chat.message         → prompt scan (observe-only, never blocks).
  *   permission.ask       → collapse the approval prompt on an existing deny.
@@ -111,8 +113,11 @@ function relay(event) {
   } catch { /* swallow */ }
 }
 
-export const SecureVectorGuard = async ({ client }) => {
+export const SecureVectorGuard = async ({ client, directory, worktree }) => {
   const baseUrl = resolveBaseUrl();
+  // The session's working folder, sent with each evaluate call so the app's
+  // rules can place relative paths (the Claude Code hook sends its cwd).
+  const cwd = (typeof directory === 'string' && directory) || (typeof worktree === 'string' && worktree) || null;
 
   // Reachability probe, once per plugin load. Keyed on the SHAPE of the
   // response (presence of the `synced` key) rather than on whether any rules
@@ -157,7 +162,7 @@ export const SecureVectorGuard = async ({ client }) => {
           tool_name: toolName,
           tool_input_preview: terminalPreview(args),
         });
-        const decision = await decide(toolName, baseUrl, sessionId, args);
+        const decision = await decide(toolName, baseUrl, sessionId, args, cwd);
         if (!decision || decision.decision === 'allow') return;
 
         const requestId = requestIdFor(callId);

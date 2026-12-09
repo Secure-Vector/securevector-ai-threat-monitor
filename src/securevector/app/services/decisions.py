@@ -53,8 +53,10 @@ UI token the same way the page does and decide. On Windows, with the flag
 off (the default), the token is obtainable the same way and only the token
 and the harness header check apply. A peer whose address is neither
 loopback nor the address the request arrived on is another machine and is
-not looked up. Sessions linked from the person's own terminal have no pid
-here and are not covered by the peer check. A same-user process can also
+not looked up. Agents started in the person's own terminal are known from
+their Guard's hook calls (services/agent_callers.py) and their process trees
+are refused the same way; while one of them runs, an asker that cannot be
+confirmed is refused too. A same-user process can also
 read the app's memory or files. The boundary that closes this is an
 approval the operating system asks the person for: `require_person` ends
 with a confirmation the person answers on this computer
@@ -63,15 +65,15 @@ with a confirmation the person answers on this computer
 
 from __future__ import annotations
 
-import asyncio
 import ipaddress
 import logging
 import os
-import shutil
 import struct
 import subprocess
 import sys
 from typing import Any, Iterable, Mapping, Optional
+
+from securevector.app.utils.loop_safe import LazySemaphore
 
 logger = logging.getLogger(__name__)
 
@@ -122,16 +124,20 @@ class _Unconfirmed(Exception):
 
 
 UNCONFIRMED = "Could not confirm who asked; try again."
+AGENT_UNCONFIRMED = "Could not confirm who is asking. Try again from the app window."
+UNRECORDABLE = "Too many agent processes to check who is asking. Try again in a few minutes."
 
 # Stands for a peer owned by another OS user (Linux): never a task's pid.
 OTHER_USER = 0
 
 # At most two lookups run at once; each spawns lsof or ps.
-_LOOKUPS = asyncio.Semaphore(2)
+_LOOKUPS = LazySemaphore(2)
 
 
 def _lsof_peer_pids(host: str, peer_port: int) -> Optional[set]:
-    exe = shutil.which("lsof") or ("/usr/sbin/lsof" if os.path.exists("/usr/sbin/lsof") else None)
+    from securevector.app.utils.system_tools import system_tool
+
+    exe = system_tool("lsof")  # never from PATH
     if not exe:
         return None
     addr = f"[{host}]" if ":" in host else host
@@ -280,6 +286,12 @@ def _win_peer_pids(peer_port: int, server_port: Optional[int], iphlpapi: Any = N
 
 def _win_ppid_map(kernel32: Any = None) -> Optional[dict]:
     """pid -> parent pid from a Toolhelp32 process snapshot."""
+    entries = _win_process_entries(kernel32)
+    return {pid: ppid for pid, (ppid, _exe) in entries.items()} if entries else None
+
+
+def _win_process_entries(kernel32: Any = None) -> Optional[dict]:
+    """pid -> (parent pid, executable name) from a Toolhelp32 snapshot."""
     import ctypes
 
     class PROCESSENTRY32W(ctypes.Structure):
@@ -307,7 +319,7 @@ def _win_ppid_map(kernel32: Any = None) -> Optional[dict]:
         entry.dwSize = ctypes.sizeof(PROCESSENTRY32W)
         ok = kernel32.Process32FirstW(snap, ctypes.byref(entry))
         while ok:
-            out[int(entry.th32ProcessID)] = int(entry.th32ParentProcessID)
+            out[int(entry.th32ProcessID)] = (int(entry.th32ParentProcessID), str(entry.szExeFile or ""))
             ok = kernel32.Process32NextW(snap, ctypes.byref(entry))
     finally:
         kernel32.CloseHandle(snap)
@@ -354,7 +366,12 @@ def _ppid_map() -> Optional[dict]:
         return _win_ppid_map()
     out: dict = {}
     try:
-        text = subprocess.run(["ps", "-A", "-o", "pid=,ppid="], capture_output=True, text=True,
+        from securevector.app.utils.system_tools import system_tool
+
+        ps = system_tool("ps")  # never from PATH
+        if not ps:
+            return None
+        text = subprocess.run([ps, "-A", "-o", "pid=,ppid="], capture_output=True, text=True,
                               timeout=2).stdout
     except Exception:  # noqa: BLE001
         text = ""
@@ -425,25 +442,99 @@ def _is_local_peer(request: Any, host: str) -> bool:
     return bool(server) and str(server[0]) == host
 
 
-def _peer_in_governed_tree(request: Any, roots: set) -> bool:
-    """True when the peer is inside a governed task's tree; raises
-    _Unconfirmed when that cannot be decided."""
+def under_agent(pid: int, roots: Iterable[int], ppids: dict) -> bool:
+    """True when `pid` or one of its parents is a remembered agent process
+    (services/agent_callers.py). The walk ends at this app's own process, so
+    the app's own window is never counted, even when the app itself was
+    started from an agent."""
+    roots = {int(r) for r in roots if r}
+    cur: Optional[int] = pid
+    me = os.getpid()
+    for _ in range(_MAX_DEPTH):
+        if cur is None or cur <= 1 or cur == me:
+            return False
+        if cur in roots:
+            return True
+        cur = _ppid(cur, ppids)
+    return False
+
+
+def _peer_in_governed_tree(request: Any, roots: set, agents: Iterable[int] = (),
+                           groups: tuple = (frozenset(), frozenset()),
+                           procs: Optional[dict] = None) -> bool:
+    """True when the peer is inside a governed task's tree or a remembered
+    agent's tree, or has a known agent harness among its ancestors (read
+    from ``procs``, a process table with command lines); raises
+    _Unconfirmed when that cannot be decided while a task or a remembered
+    agent runs. With neither, an asker that cannot be looked up is let
+    through as before."""
+    from securevector.app.services import agent_callers
+
+    known = bool(roots) or bool(agents)
     client = getattr(request, "client", None)
     host = getattr(client, "host", None)
     port = getattr(client, "port", None)
     if not host or not port:
+        if not known:
+            return False
         raise _Unconfirmed()
     if not _is_local_peer(request, str(host)):
         return False
     url = getattr(request, "url", None)
     server_port = getattr(url, "port", None)
-    pids = peer_pids(str(host), int(port), int(server_port) if server_port else None)
+    try:
+        pids = peer_pids(str(host), int(port), int(server_port) if server_port else None)
+    except Exception:  # noqa: BLE001 - a failed lookup decides nothing
+        if not known:
+            return False
+        raise
     if not pids:
+        if not known:
+            return False
         raise _Unconfirmed()
+    # Second barrier, independent of what hook calls recorded: an agent
+    # harness above the asker.
+    if procs and agent_callers.harness_above(pids, procs):
+        return True
+    if not known:
+        return False
     table = _ppid_map()
     if table is None:
         raise _Unconfirmed()
-    return any(in_tree(p, roots, table) for p in pids)
+    if any(in_tree(p, roots, table) for p in pids):
+        return True
+    if agents and any(under_agent(p, agents, table) for p in pids):
+        return True
+    return any(_shares_group(p, groups) for p in pids)
+
+
+def _shares_group(pid: int, groups: tuple) -> bool:
+    from securevector.app.services import agent_callers
+
+    pgids, sids = groups
+    if not pid or not (pgids or sids):
+        return False
+    pg, sid = agent_callers.group_ids(pid)
+    return bool((pg and pg in pgids) or (sid and sid in sids))
+
+
+def _caller_check(request: Any, roots: set) -> tuple:
+    """(hit, live remembered agents), run in a worker thread."""
+    from securevector.app.services import agent_callers
+
+    # The expensive part (the full process table with command lines, the
+    # agents' groups) runs here, when a person-checked route is asked; a
+    # hook call only records its caller (services/agent_callers.py). The
+    # table is read on every check: the harness barrier needs it even when
+    # nothing was recorded.
+    table = agent_callers.snapshot()
+    agents = agent_callers.agent_roots(table=table) if table is not None else (
+        agent_callers.agent_roots() if agent_callers.has_entries() else set())
+    try:
+        groups = agent_callers.agent_groups(agents, table=table) if agents else (frozenset(), frozenset())
+        return _peer_in_governed_tree(request, roots, agents, groups, procs=table), agents
+    except Exception as exc:  # noqa: BLE001
+        raise _Unconfirmed(bool(agents)) from exc
 
 
 async def refuse_governed_caller(request: Any, manager: Any = None) -> None:
@@ -461,21 +552,32 @@ async def refuse_governed_caller(request: Any, manager: Any = None) -> None:
         raise HTTPException(status_code=403, detail=REFUSED)
     if manager is None:
         manager = getattr(getattr(getattr(request, "app", None), "state", None), "terminal_manager", None)
+    import anyio
+
+    from securevector.app.services import agent_callers
+
     if not peer_check_enabled():
+        # The asker cannot be looked up. While an agent seen through its
+        # hooks still runs, that is not taken as the person.
+        if agent_callers.has_entries() and await anyio.to_thread.run_sync(agent_callers.agent_roots):
+            raise HTTPException(status_code=503, detail=AGENT_UNCONFIRMED)
+        if agent_callers.unrecordable():
+            raise HTTPException(status_code=503, detail=UNRECORDABLE)
         return
     roots = governed_pids(manager)
-    if not roots:
-        return
-    import anyio
 
     try:
         async with _LOOKUPS:
-            hit = await anyio.to_thread.run_sync(_peer_in_governed_tree, request, roots)
+            hit, _agents = await anyio.to_thread.run_sync(_caller_check, request, roots)
     except Exception:  # noqa: BLE001 - unconfirmed, a timeout or an error all refuse
         logger.debug("decision peer check unconfirmed", exc_info=True)
-        raise HTTPException(status_code=503, detail=UNCONFIRMED) from None
+        raise HTTPException(status_code=503, detail=UNCONFIRMED if roots else AGENT_UNCONFIRMED) from None
     if hit:
         raise HTTPException(status_code=403, detail=REFUSED)
+    # An agent may run that could not be recorded (the table was full):
+    # never taken as the person.
+    if agent_callers.unrecordable():
+        raise HTTPException(status_code=503, detail=UNRECORDABLE)
 
 
 async def require_person(http_request: Any, token: Optional[str], manager: Any = None,
@@ -492,6 +594,19 @@ async def require_person(http_request: Any, token: Optional[str], manager: Any =
     # Nothing is applied on the page's request alone: the person confirms
     # on this computer first (services/confirmations.py).
     await confirmations.gate(http_request, summary=summary)
+
+
+async def require_person_token(http_request: Any, token: Optional[str], manager: Any = None) -> None:
+    """The per-run UI token, then the caller check, without the confirmation
+    on this computer. For writes that change app state but are frequent or
+    low impact (polling, preferences, test sends)."""
+    from securevector.app.server.routes.jit_access import _require_ui_token
+    from securevector.app.services import confirmations
+
+    if confirmations.is_replay(http_request):
+        return
+    _require_ui_token(token)
+    await refuse_governed_caller(http_request, manager)
 
 
 def decision_secrets() -> tuple:

@@ -225,21 +225,30 @@ async function readAllStdin() {
  * Fail-open on every error path, matching the rest of this plugin. A policy
  * that opted into fail-closed is enforced server-side, where the policy lives.
  */
-async function decideEgress(baseUrl, toolName, toolInput, sessionId, mcpEndpoint) {
+async function decideEgress(baseUrl, toolName, toolInput, sessionId, mcpEndpoint, opts = {}) {
   try {
-    const result = await evaluateEgress(baseUrl, {
+    const body = {
       tool_name: toolName,
       tool_input: toolInput || {},
       runtime_kind: RUNTIME_KIND,
       session_id: sessionId,
       mcp_endpoint: mcpEndpoint || null,
-    });
+    };
+    // The working folder lets the app's action rules resolve relative paths;
+    // input_trimmed says a large write was sent as its path only.
+    if (opts && typeof opts.cwd === 'string' && opts.cwd) body.cwd = opts.cwd;
+    if (opts && opts.inputTrimmed) body.input_trimmed = true;
+    const result = await evaluateEgress(baseUrl, body);
     if (!result || result.action !== 'block') return { decision: 'allow' };
     const top = Array.isArray(result.verdicts)
       ? result.verdicts.find((v) => v && v.action === 'block')
       : null;
     let reason = (top && top.reason) || result.reason || 'Blocked by egress policy';
-    if (top && top.remediation) reason += ` ${top.remediation}`;
+    if ((result.decision === 'stop' || result.decision === 'hold') && typeof result.title === 'string') {
+      // An action rule: the title and reason, then how to allow it.
+      const how = typeof result.how_to_allow === 'string' ? result.how_to_allow : (top && top.remediation) || '';
+      reason = `${result.title}: ${(top && top.reason) || ''}`.trim() + (how ? `\n${how}` : '');
+    } else if (top && top.remediation) reason += ` ${top.remediation}`;
     return {
       decision: 'deny',
       reason,

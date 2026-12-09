@@ -54,7 +54,7 @@ Synced rules are read-only on the device; authoring lives in the cloud admin. Th
 
 ## Pointing your agent at the proxy
 
-For frameworks without an SDK (Ollama, n8n, Dify, raw HTTP clients), point your application at SecureVector's proxy instead of the provider's API. LangChain, LangGraph and CrewAI should use their SDK instead; do not use both, or model calls are counted twice. If the proxy is not running, calls through it fail rather than skip the check. OpenClaw/ClawdBot users only need this when block mode is enabled.
+For frameworks without an SDK (Ollama, n8n, Dify, raw HTTP clients), point your application at SecureVector's proxy instead of the provider's API. LangChain, LangGraph and CrewAI should use their SDK instead; do not use both, or model calls are counted twice. If the proxy is not running, calls through it fail rather than skip the check. OpenClaw/ClawdBot users only need this when Block Mode is on.
 
 Start the proxy from **Connect Agents** → **Start Proxy**, then set the base URL in your agent's environment:
 

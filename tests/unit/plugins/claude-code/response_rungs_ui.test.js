@@ -94,7 +94,8 @@ test('Turn on is disabled until shadow is complete', () => {
   const base = { harness: 'claude-code', mode: 'shadow', sessions: 8, sessions_needed: 10, days: 5, days_needed: 7, unintended: 0, complete: false, early_ended: false, can_activate: false };
   const off = R.modeRowHtml(base);
   assert.match(off, /data-rung-on="claude-code" disabled/);
-  assert.match(off, /8 of 10 sessions, 5 of 7 days, 0 unintended/);
+  assert.match(off, /8 of 10 sessions, 5 of 7 days, 0 marked not needed/);
+  assert.doesNotMatch(off, /unintended/);
   assert.match(off, /data-rung-early/);
   assert.match(off, /data-rung-shadow/);
   const on = R.modeRowHtml(Object.assign({}, base, { complete: true, can_activate: true }));
@@ -135,4 +136,101 @@ test('Settings card uses plain words: Automatic actions, Test mode (logs only in
   assert.match(read('js/pages/terminals.js'), /section\('Automatic actions',/);
   const all = R.INTRO + R.modeRowHtml(base) + R.modeRowHtml(Object.assign({}, base, { mode: 'active' })) + R.wouldHaveText({ count: 0 });
   assert.doesNotMatch(all.replace(/data-rung-[a-z]+/g, ''), /[Ss]hadow|Response rungs|Active/);
+});
+
+test('three modes: Off, Test, On, with the stored one marked', () => {
+  const R = load();
+  const base = { harness: 'claude-code', mode: 'shadow', sessions: 10, sessions_needed: 10, days: 7, days_needed: 7, unintended: 0, complete: true, early_ended: false, can_activate: true, blocking: [] };
+  for (const [mode, state] of [['off', 'Off'], ['shadow', 'Test mode, ready'], ['active', 'On']]) {
+    const html = R.modeRowHtml(Object.assign({}, base, { mode }));
+    assert.match(html, new RegExp(`rung-mode-state[^>]*>${state}<`));
+    assert.match(html, />Off</);
+    assert.match(html, />Test</);
+    assert.match(html, />On</);
+    assert.match(html, /data-rung-off="claude-code"/);
+    const pressed = { off: 'data-rung-off', shadow: 'data-rung-shadow', active: 'data-rung-on' }[mode];
+    assert.match(html, new RegExp(`${pressed}="claude-code"[^>]*aria-pressed="true"`));
+  }
+});
+
+test('the Off button posts mode off', async () => {
+  const R = load();
+  const calls = [];
+  const btns = {};
+  const host = {
+    innerHTML: '',
+    querySelector() { return { hidden: true, innerHTML: '', querySelector() { return {}; } }; },
+    querySelectorAll(sel) {
+      if (sel !== '[data-rung-off]') return [];
+      const b = { getAttribute: () => 'codex', onclick: null };
+      btns.off = b;
+      return [b];
+    },
+  };
+  const api = {
+    terminalsRungModes: async () => ({ modes: [{ harness: 'codex', mode: 'shadow', sessions: 0, sessions_needed: 10, days: 0, days_needed: 7, unintended: 0, can_activate: false, blocking: [] }] }),
+    terminalsRungMode: async (id, body) => { calls.push([id, body]); },
+  };
+  await R.renderCard(host, api);
+  await btns.off.onclick();
+  assert.equal(JSON.stringify(calls[0]), JSON.stringify(['codex', { mode: 'off' }]));
+});
+
+test('fresh install: the default in force and the Off choice, before any agent is seen', async () => {
+  const R = load();
+  const calls = [];
+  const offs = [];
+  const host = {
+    innerHTML: '',
+    querySelector() { return { hidden: true, innerHTML: '', querySelector() { return {}; } }; },
+    querySelectorAll(sel) {
+      if (sel !== '[data-rung-off]') return [];
+      return Object.keys(R.HARNESS_WORDS).map((id) => { const b = { getAttribute: () => id, onclick: null }; offs.push(b); return b; });
+    },
+  };
+  const line = 'Until you choose: credential rule On for home credentials, Test for project .env files.';
+  const api = {
+    terminalsRungModes: async () => ({ modes: [], rule_default: line }),
+    terminalsRungMode: async (id, body) => { calls.push([id, body]); },
+  };
+  await R.renderCard(host, api);
+  assert.match(host.innerHTML, /Until you choose: credential rule On for home credentials, Test for project \.env files\./);
+  for (const [id, label] of Object.entries(R.HARNESS_WORDS)) {
+    assert.ok(host.innerHTML.includes(`data-rung-off="${id}"`), id);
+    assert.ok(host.innerHTML.includes(`<strong>${label}</strong>`), label);
+  }
+  assert.doesNotMatch(host.innerHTML, /data-rung-on=/, 'On waits for a test period');
+  await offs[0].onclick();
+  assert.equal(JSON.stringify(calls[0]), JSON.stringify([offs[0].getAttribute(), { mode: 'off' }]));
+  // No server default (every tool has a chosen mode): no line.
+  const h2 = { innerHTML: '', querySelector() { return {}; }, querySelectorAll() { return []; } };
+  await R.renderCard(h2, { terminalsRungModes: async () => ({ modes: [] }) });
+  assert.doesNotMatch(h2.innerHTML, /Until you choose/);
+});
+
+test('the row says what is blocking On, and shows a settings-changed note', () => {
+  const R = load();
+  const base = { harness: 'codex', mode: 'shadow', sessions: 10, sessions_needed: 10, days: 7, days_needed: 7, unintended: 1, complete: false, early_ended: false, can_activate: false,
+    blocking: ['1 hold marked not needed in the last 7 days'] };
+  assert.match(R.modeRowHtml(base), /1 hold marked not needed in the last 7 days/);
+  const on = R.modeRowHtml(Object.assign({}, base, { mode: 'active', can_activate: true, blocking: [], note: 'Settings changed. Review before relying on holds.' }));
+  assert.match(on, /Settings changed\. Review before relying on holds\./);
+  // The progress line uses the same plain words; only the blocking line is gone.
+  assert.doesNotMatch(R.modeRowHtml(Object.assign({}, base, { blocking: [] })), /in the last 7 days/);
+});
+
+test('test-mode rule events are shown in one line, app and terminal sessions apart', () => {
+  const R = load();
+  const base = { harness: 'claude-code', mode: 'shadow', sessions: 3, sessions_needed: 10, days: 2, days_needed: 7, unintended: 0, complete: false, early_ended: false, can_activate: false };
+  const html = R.modeRowHtml(Object.assign({}, base, { test_events: { app: 2, terminal: 5 } }));
+  assert.match(html, /Rule events in test mode: 2 from app sessions, 5 from terminal sessions/);
+  assert.doesNotMatch(R.modeRowHtml(base), /Rule events in test mode/);
+});
+
+test('until a mode is chosen the row says what the credential rule does', () => {
+  const R = load();
+  const base = { harness: 'claude-code', mode: 'shadow', sessions: 0, sessions_needed: 10, days: 0, days_needed: 7, unintended: 0, complete: false, early_ended: false, can_activate: false };
+  const line = 'Until you choose: credential rule On for home credentials, Test for project .env files.';
+  assert.match(R.modeRowHtml(Object.assign({}, base, { rule_default: line })), /Until you choose: credential rule On for home credentials, Test for project \.env files\./);
+  assert.doesNotMatch(R.modeRowHtml(Object.assign({}, base, { rule_default: null })), /Until you choose/);
 });

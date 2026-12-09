@@ -32,7 +32,10 @@ from securevector.app.server.routes import hooks_opencode as mod
 # origin could POST them and remove a Guard from under live sessions. These
 # tests therefore have to present what the app's own page presents. Reads
 # (status) are unchanged and still need nothing.
-PAGE_HEADERS = {"host": "127.0.0.1:8741", "origin": "http://127.0.0.1:8741"}
+from securevector.app.server.routes.jit_access import _UI_TOKEN as _PAGE_UI_TOKEN  # noqa: E402
+
+# The page attaches the per-run UI token to plugin install and removal.
+PAGE_HEADERS = {"host": "127.0.0.1:8741", "origin": "http://127.0.0.1:8741", "x-sv-ui-token": _PAGE_UI_TOKEN}
 
 
 

@@ -27,6 +27,7 @@ Design notes that matter downstream:
   enforcement, not a bug to be fixed by more regexes.
 """
 
+import functools
 import logging
 import re
 import shlex
@@ -129,6 +130,10 @@ _PACKAGE_MANAGERS = {
     "helm": {"pull": READ, "push": WRITE},
     "poetry": {"add": READ, "install": READ, "publish": WRITE},
 }
+
+# Flags that turn a registry write into a check that uploads nothing. Only the
+# long form: none of the tools above defines a short dry-run flag for publish.
+_DRY_RUN_FLAGS = frozenset({"--dry-run"})
 
 # The registry each package manager talks to when no explicit index is given.
 # Used so a `npm publish` with no --registry still resolves to a destination
@@ -314,10 +319,45 @@ def redact_secrets(text: str) -> str:
     return out
 
 
+_REDACT_WINDOW = 2048
+_NON_BLANK = re.compile(r"\S+")
+
+
+def _evidence(tokens, limit: int = 160) -> str:
+    """The redacted, truncated evidence line for an argv. Only the leading
+    words that can reach the line are joined, and the result is cached:
+    one command can yield thousands of destinations with the same argv."""
+    head = []
+    size = 0
+    for tok in tokens:
+        head.append(tok)
+        size += len(tok) + 1
+        if size > limit + _REDACT_WINDOW:
+            break
+    return _evidence_of(tuple(head), limit)
+
+
+@functools.lru_cache(maxsize=32)
+def _evidence_of(head: tuple, limit: int) -> str:
+    return _truncate(" ".join(head), limit)
+
+
 def _truncate(text: str, limit: int = 160) -> str:
     # Redact BEFORE truncating: truncating first can slice a token in half and
-    # leave a prefix that no pattern matches, defeating the redaction.
-    text = " ".join(redact_secrets(str(text)).split())
+    # leave a prefix that no pattern matches, defeating the redaction. Only a
+    # window well past the limit is redacted (each pattern's match is capped
+    # far below it), so the cost does not grow with the command: this runs
+    # once per destination, and a command can name thousands.
+    # Whitespace is collapsed first, word by word, so a run of blanks (even
+    # thousands at the start) does not use up the window.
+    head: list = []
+    size = 0
+    for m in _NON_BLANK.finditer(str(text)):
+        head.append(m.group(0))
+        size += len(m.group(0)) + 1
+        if size > limit + _REDACT_WINDOW:
+            break
+    text = " ".join(redact_secrets(" ".join(head)).split())
     return text if len(text) <= limit else text[: limit - 1] + "…"
 
 
@@ -364,8 +404,10 @@ def _classify_http(tokens, detector: str):
         # telnet options; `-F` is a form post, `-f` is fail-fast. Comparing the
         # lowercased token would classify an upload as a read. Long flags are
         # matched case-insensitively, which is harmless.
-        if tok in _CURL_WRITE_FLAGS or low in _WGET_WRITE_FLAGS or (
-            tok.startswith("--") and low in _CURL_WRITE_FLAGS
+        # A long flag may carry its value after "=" (`--post-data=x`).
+        long_name = low.split("=", 1)[0] if low.startswith("--") else low
+        if tok in _CURL_WRITE_FLAGS or long_name in _WGET_WRITE_FLAGS or (
+            tok.startswith("--") and long_name in _CURL_WRITE_FLAGS
         ):
             operation = WRITE
         # `-X POST` / `--request POST` / httpie's bare `POST url`
@@ -417,7 +459,7 @@ def _classify_http(tokens, detector: str):
             attempts.append(EgressAttempt(
                 host=host, operation=operation, kind="http", detector=detector,
                 confidence=PARSED, scheme=scheme, port=port,
-                evidence=_truncate(" ".join(tokens)),
+                evidence=_evidence(tokens),
             ))
     if not attempts:
         # We recognised a network binary but could not recover a host — a flag
@@ -425,7 +467,7 @@ def _classify_http(tokens, detector: str):
         # hostless attempt so the policy still sees that egress was attempted.
         attempts.append(EgressAttempt(
             host=None, operation=operation, kind="http", detector=detector,
-            confidence=HEURISTIC, evidence=_truncate(" ".join(tokens)),
+            confidence=HEURISTIC, evidence=_evidence(tokens),
         ))
     return attempts
 
@@ -452,7 +494,7 @@ def _classify_git(tokens, detector: str):
                 continue
             attempts.append(EgressAttempt(
                 host=host, operation=operation, kind="git", detector=detector,
-                confidence=PARSED, evidence=_truncate(" ".join(tokens)),
+                confidence=PARSED, evidence=_evidence(tokens),
                 inline_remote=True,
             ))
             continue
@@ -461,7 +503,7 @@ def _classify_git(tokens, detector: str):
             attempts.append(EgressAttempt(
                 host=host, operation=operation, kind="git", detector=detector,
                 confidence=PARSED, scheme=scheme, port=port,
-                evidence=_truncate(" ".join(tokens)),
+                evidence=_evidence(tokens),
                 inline_remote=True,
             ))
 
@@ -473,7 +515,7 @@ def _classify_git(tokens, detector: str):
         # not read as "no egress happened".
         attempts.append(EgressAttempt(
             host=None, operation=operation, kind="git", detector=detector,
-            confidence=HEURISTIC, evidence=_truncate(" ".join(tokens)),
+            confidence=HEURISTIC, evidence=_evidence(tokens),
         ))
     return attempts
 
@@ -499,6 +541,15 @@ def _classify_package(tokens, detector: str):
         nested = [t for t in tokens[2:] if not t.startswith("-")]
         if nested:
             operation = {"install": READ, "download": READ}.get(nested[0].lower(), UNKNOWN)
+    # `yarn npm publish` (Yarn 2+) carries the registry verb one level down.
+    if binary == "yarn" and sub == "npm":
+        nested = [t for t in tokens[2:] if not t.startswith("-")]
+        if nested:
+            operation = {"publish": WRITE, "info": READ, "whoami": READ, "audit": READ}.get(
+                nested[0].lower(), UNKNOWN)
+    # A dry run checks the package and uploads nothing.
+    if operation == WRITE and any(t.lower() in _DRY_RUN_FLAGS for t in tokens[2:]):
+        operation = READ
 
     is_publish = operation == WRITE
 
@@ -528,7 +579,7 @@ def _classify_package(tokens, detector: str):
 
     return [EgressAttempt(
         host=host, operation=operation, kind="package", detector=detector,
-        confidence=confidence, evidence=_truncate(" ".join(tokens)),
+        confidence=confidence, evidence=_evidence(tokens),
         is_publish=is_publish,
     )]
 
@@ -615,7 +666,7 @@ def _classify_raw_socket(tokens, detector: str):
     return [EgressAttempt(
         host=host, operation=UNKNOWN, kind="raw_socket", detector=detector,
         confidence=PARSED if host and not recovered else HEURISTIC, port=port,
-        evidence=_truncate(" ".join(tokens)),
+        evidence=_evidence(tokens),
     )]
 
 
@@ -641,12 +692,41 @@ def _classify_scp_like(tokens, detector: str):
     if not remotes:
         return [EgressAttempt(
             host=None, operation=UNKNOWN, kind="raw_socket", detector=detector,
-            confidence=HEURISTIC, evidence=_truncate(" ".join(tokens)),
+            confidence=HEURISTIC, evidence=_evidence(tokens),
         )]
     return [EgressAttempt(
         host=h, operation=operation, kind="raw_socket", detector=detector,
-        confidence=PARSED, evidence=_truncate(" ".join(tokens)),
+        confidence=PARSED, evidence=_evidence(tokens),
     ) for h in remotes]
+
+
+_SHELL_C_NAMES = frozenset({"sh", "bash", "zsh", "dash", "ksh", "mksh", "ash", "yash"})
+
+
+def _parsed_argvs(command: str):
+    """The simple commands of `command` from the shared shell parser, with
+    wrappers (timeout, env, nice, nohup, sudo...) taken off and the scripts
+    of ``sh -c`` read as commands of their own; None when the parser could
+    not read it in full (the segment splitter below is used then)."""
+    try:
+        from securevector.core.shell_parse import parse
+
+        parsed = parse(command)
+    except Exception:  # noqa: BLE001 - the plain splitter still runs
+        return None
+    if not parsed.complete or not parsed.commands:
+        return None
+    out = []
+    for simple in parsed.commands:
+        argv = list(simple.argv or [])
+        if not argv:
+            continue
+        name = argv[0].rsplit("/", 1)[-1].lower()
+        # The script of `sh -c` is listed as its own commands.
+        if name in _SHELL_C_NAMES and any(a in ("-c", "-lc", "-ic") for a in argv[1:3]):
+            continue
+        out.append(argv)
+    return out
 
 
 def extract_from_bash(command: str) -> ExtractionResult:
@@ -662,14 +742,21 @@ def extract_from_bash(command: str) -> ExtractionResult:
     attempts = []
     unparseable = 0
 
-    for segment in _split_shell_segments(command):
-        try:
-            tokens = shlex.split(segment, comments=True)
-        except ValueError:
-            # Unbalanced quotes — common in agent-written one-liners. Fall back
-            # to whitespace splitting rather than dropping the segment silently.
-            tokens = segment.split()
-            unparseable += 1
+    parsed = _parsed_argvs(command)
+    if parsed is not None:
+        units = [(" ".join(argv), list(argv)) for argv in parsed]
+    else:
+        units = []
+        for segment in _split_shell_segments(command):
+            try:
+                units.append((segment, shlex.split(segment, comments=True)))
+            except ValueError:
+                # Unbalanced quotes — common in agent-written one-liners. Fall
+                # back to whitespace splitting rather than dropping it silently.
+                units.append((segment, segment.split()))
+                unparseable += 1
+
+    for segment, tokens in units:
         if not tokens:
             continue
 
@@ -678,11 +765,15 @@ def extract_from_bash(command: str) -> ExtractionResult:
         # is classified on `curl`, not on `FOO=bar`. Parenthesised explicitly:
         # relying on `and` binding tighter than `or` here is the kind of thing
         # that silently inverts during a later edit.
-        while tokens and (
-            ("=" in tokens[0].split(" ")[0] and not tokens[0].startswith("-"))
-            or tokens[0].lower() in ("sudo", "env", "command", "nohup")
+        # An index, not repeated slicing: thousands of leading assignments
+        # must not cost a copy of the list each.
+        lead = 0
+        while lead < len(tokens) and (
+            ("=" in tokens[lead].split(" ")[0] and not tokens[lead].startswith("-"))
+            or tokens[lead].lower() in ("sudo", "env", "command", "nohup")
         ):
-            tokens = tokens[1:]
+            lead += 1
+        tokens = tokens[lead:]
         if not tokens:
             continue
 

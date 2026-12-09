@@ -383,7 +383,34 @@ function isNetworkCapable(toolName) {
   return NETWORK_CAPABLE.has(n) || n.startsWith('mcp__');
 }
 
-async function decide(toolName, baseUrl, sessionId = null, toolInput = null) {
+/**
+ * Tools the app's action rules judge: the shell ("Bash") and apply_patch,
+ * Codex's one file-writing tool. Codex has no file read tool; reads go
+ * through the shell. Sent to the same evaluate check with the session's
+ * working folder.
+ */
+const ACTION_CHECKED = new Set(['bash', 'apply_patch']);
+
+function needsEvaluate(toolName) {
+  return isNetworkCapable(toolName) || ACTION_CHECKED.has(String(toolName || '').toLowerCase());
+}
+
+// Past this size a patch is sent as its file header lines only, so a large
+// write adds no upload to the decision; the app judges the paths.
+const EVALUATE_INPUT_MAX_CHARS = 64 * 1024;
+const PATCH_HEADER = /^\*\*\* (?:Add File|Update File|Delete File|Move to): .*$/gm;
+
+function evaluateInput(toolName, toolInput) {
+  const input = toolInput && typeof toolInput === 'object' ? toolInput : {};
+  if (String(toolName || '').toLowerCase() !== 'apply_patch') return { input, trimmed: false };
+  let size = 0;
+  try { size = JSON.stringify(input).length; } catch { size = Infinity; }
+  if (size <= EVALUATE_INPUT_MAX_CHARS) return { input, trimmed: false };
+  const text = typeof input.command === 'string' ? input.command : '';
+  return { input: { command: (text.match(PATCH_HEADER) || []).join('\n') }, trimmed: true };
+}
+
+async function decide(toolName, baseUrl, sessionId = null, toolInput = null, cwd = null) {
   const candidates = normalize(toolName);
   // Tool-permission rules key off the tool NAME. Egress rules key off the
   // DESTINATION, so a tool with no name-based rule can still be denied for
@@ -417,7 +444,7 @@ async function decide(toolName, baseUrl, sessionId = null, toolInput = null) {
       };
     }
   }
-  return decideEgress(toolName, toolInput, baseUrl, sessionId);
+  return decideEgress(toolName, toolInput, baseUrl, sessionId, cwd);
 }
 
 
@@ -425,21 +452,29 @@ async function decide(toolName, baseUrl, sessionId = null, toolInput = null) {
  * Second gate: does this call's network destination violate the egress policy?
  * Fail-open on every error path, consistent with the fail-open invariant.
  */
-async function decideEgress(toolName, toolInput, baseUrl, sessionId) {
-  if (!isNetworkCapable(toolName)) return ALLOW;
+async function decideEgress(toolName, toolInput, baseUrl, sessionId, cwd = null) {
+  if (!needsEvaluate(toolName)) return ALLOW;
   try {
-    const result = await evaluateEgress(baseUrl, {
+    const sent = evaluateInput(toolName, toolInput);
+    const body = {
       tool_name: toolName,
-      tool_input: toolInput || {},
+      tool_input: sent.input,
       runtime_kind: RUNTIME_KIND,
       session_id: sessionId,
-    });
+    };
+    if (sent.trimmed) body.input_trimmed = true;
+    if (typeof cwd === 'string' && cwd) body.cwd = cwd;
+    const result = await evaluateEgress(baseUrl, body);
     if (!result || result.action !== 'block') return ALLOW;
     const top = Array.isArray(result.verdicts)
       ? result.verdicts.find((v) => v && v.action === 'block')
       : null;
     let reason = (top && top.reason) || result.reason || 'Blocked by egress policy';
-    if (top && top.remediation) reason += ` ${top.remediation}`;
+    if ((result.decision === 'stop' || result.decision === 'hold') && typeof result.title === 'string') {
+      // An action rule: the title and reason, then how to allow it.
+      const how = typeof result.how_to_allow === 'string' ? result.how_to_allow : (top && top.remediation) || '';
+      reason = `${result.title}: ${(top && top.reason) || ''}`.trim() + (how ? `\n${how}` : '');
+    } else if (top && top.remediation) reason += ` ${top.remediation}`;
     return {
       decision: 'deny',
       reason,
@@ -477,9 +512,10 @@ async function main() {
   const baseUrl = resolveBaseUrl();
   const sessionId = (event && (event.session_id || event.sessionId)) || null;
   const toolInputForCall = (event && (event.tool_input || event.toolInput)) || null;
+  const cwd = (event && typeof event.cwd === 'string' && event.cwd) || null;
   let decision = ALLOW;
   try {
-    decision = await decide(toolName, baseUrl, sessionId, toolInputForCall);
+    decision = await decide(toolName, baseUrl, sessionId, toolInputForCall, cwd);
   } catch {
     decision = ALLOW;
   }
@@ -523,6 +559,8 @@ if (require.main === module) {
 }
 
 module.exports = {
+  needsEvaluate,
+  evaluateInput,
   decide,
   decideFromOverrides,
   stepUpFromMarker,

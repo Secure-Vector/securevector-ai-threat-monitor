@@ -14,7 +14,8 @@ from __future__ import annotations
 
 import logging
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Depends
+from securevector.app.server.routes._person import person_token
 from pydantic import BaseModel, Field
 
 from securevector.app.database.connection import get_database
@@ -64,7 +65,7 @@ async def audit_report() -> dict:
     return report
 
 
-@router.delete("/instant-audit/report")
+@router.delete("/instant-audit/report", dependencies=[Depends(person_token)])
 async def delete_report() -> dict:
     ok = get_instant_audit_service().delete_report()
     if not ok:

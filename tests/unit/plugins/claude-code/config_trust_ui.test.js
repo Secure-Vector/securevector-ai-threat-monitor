@@ -53,6 +53,23 @@ test('setup scan card shows counts and lists the risky harness first, with no ha
   assert.ok(!/—/.test(html), 'no em dash in the copy');
 });
 
+test('setup scan says what it counts: config files, not SecureVector\'s own plugin', () => {
+  // The scan leaves out SecureVector's own plugin and entries, so a harness
+  // with only the Guard installed has nothing counted. It must not read as
+  // "Nothing configured · 0 hooks" beside a plugin shown as installed.
+  const CT = loadTrust();
+  const html = CT.setupScanHtml({
+    totals: { harnesses: 1 },
+    harnesses: [{ harness: 'codex', label: 'Codex', state: 'none', counts: { mcp_servers: 0, hooks: 0, rules: 0 }, risks: [], changes: [] }],
+  });
+  assert.doesNotMatch(html, /Nothing configured/);
+  assert.doesNotMatch(html, /0 hooks/);
+  assert.match(html, /Nothing else in its config files/);
+  assert.match(html, /1 harness: nothing in their config files besides SecureVector&#39;s own\./);
+  assert.match(CT.setupScanHtml(STATUS), /1 mod\. From their config files, not counting SecureVector&#39;s own\./);
+  assert.ok(!/—/.test(html));
+});
+
 test('setup scan card with nothing found says so plainly', () => {
   const html = loadTrust().setupScanHtml({ harnesses: [], totals: {} });
   assert.match(html, /No agent harness setup found on this device yet\./);

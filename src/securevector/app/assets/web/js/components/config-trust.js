@@ -21,7 +21,7 @@ const ConfigTrust = {
     },
 
     STATE_WORDS: {
-        pinned: 'Approved', new: 'Not approved yet', changed: 'Changed', none: 'Nothing configured',
+        pinned: 'Approved', new: 'Not approved yet', changed: 'Changed', none: 'Nothing else in its config files',
         unknown: 'Unknown', trusted: 'Trusted', unparsed: 'Could not check',
     },
 
@@ -99,6 +99,8 @@ const ConfigTrust = {
         const changed = t.changed || 0;
         const n = (v, one, many) => `${this._esc(v || 0)} ${v === 1 ? one : many}`;
         const head = `${n(t.harnesses || hs.length, 'harness', 'harnesses')}: ${n(t.mcp_servers, 'MCP server', 'MCP servers')}, ${n(t.hooks, 'hook', 'hooks')}, ${n(t.rules, 'rules file', 'rules files')}${t.mods ? `, ${n(t.mods, 'mod', 'mods')}` : ''}.`;
+        const counted = (t.mcp_servers || 0) + (t.hooks || 0) + (t.rules || 0) + (t.mods || 0) > 0;
+        const empty = `${n(t.harnesses || hs.length, 'harness', 'harnesses')}: ${this._esc("nothing in their config files besides SecureVector's own.")}`;
         const flags = [];
         if (changed) flags.push(`<span class="ct-pill is-red">${this._esc(changed)} changed</span>`);
         if (risky) flags.push(`<span class="ct-pill is-red">${this._esc(risky)} risky</span>`);
@@ -111,12 +113,14 @@ const ConfigTrust = {
             return `<div class="ct-harness" data-ct-harness="${this._esc(v.harness)}">`
                 + `<div class="ct-harness-head"><span class="ct-harness-name">${this._esc(v.label)}</span>`
                 + `<span class="ct-state ${this._stateClass(v.state)}">${this._esc(this.STATE_WORDS[v.state] || v.state)}</span>`
-                + `<span class="ct-counts">${this._esc(this._countsLine(v.counts))}</span>${approve}</div>`
+                // The scan leaves out SecureVector's own plugin and entries, so
+                // all-zero counts would contradict a plugin shown as installed.
+                + (v.state === 'none' ? '' : `<span class="ct-counts">${this._esc(this._countsLine(v.counts))}</span>`) + approve + '</div>'
                 + this._risksHtml(v.risks) + this._changesHtml(v) + '</div>';
         }).join('');
         return '<section class="ct-card" data-ct-setup aria-label="Your agent setup">'
             + `<div class="ct-card-head"><h3>Your agent setup</h3>${flags.join('')}</div>`
-            + `<p class="ct-muted">${head} Read from config files only; nothing was started.</p>${rows}</section>`;
+            + `<p class="ct-muted">${counted ? `${head} ${this._esc("From their config files, not counting SecureVector's own.")}` : empty} Nothing was started.</p>${rows}</section>`;
     },
 
     /** Per-harness Setup trust card on the Integrations page. */

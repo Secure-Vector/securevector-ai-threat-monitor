@@ -17,7 +17,8 @@ import platform
 import tempfile
 from pathlib import Path
 
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, HTTPException, Query, Depends
+from securevector.app.server.routes._person import person_confirmed, person_token
 from fastapi.responses import Response
 from pydantic import BaseModel, Field, field_validator
 
@@ -572,7 +573,7 @@ async def get_scan_record(scan_id: str):
     return _record_to_detail(record)
 
 
-@router.delete("/skill-scans/history/{scan_id}", status_code=204)
+@router.delete("/skill-scans/history/{scan_id}", status_code=204, dependencies=[Depends(person_token)])
 async def delete_scan_record(scan_id: str):
     """Hard-delete a scan record."""
     _validate_scan_id(scan_id)
@@ -713,7 +714,7 @@ async def scan_from_url(request: ScanUrlRequest):
     )
 
 
-@router.post("/skill-scans/install", response_model=InstallSkillResponse)
+@router.post("/skill-scans/install", response_model=InstallSkillResponse, dependencies=[Depends(person_confirmed)])
 async def install_skill_from_temp(request: InstallSkillRequest):
     """Install a scanned skill from temp directory to ~/.openclaw/skills/."""
     from securevector.app.services.url_skill_fetcher import install_skill, UrlFetchError

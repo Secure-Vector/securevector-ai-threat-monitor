@@ -25,7 +25,10 @@ from securevector.app.server.routes import (
 from securevector.app.terminals.auth import TerminalAuth
 
 SUBS = {"http://localhost:8741": "http://127.0.0.1:9999"}
-PAGE = {"host": "127.0.0.1:8741", "origin": "http://127.0.0.1:8741"}
+from securevector.app.server.routes.jit_access import _UI_TOKEN as _PAGE_UI_TOKEN  # noqa: E402
+
+# The page attaches the per-run UI token to plugin install, update and removal.
+PAGE = {"host": "127.0.0.1:8741", "origin": "http://127.0.0.1:8741", "x-sv-ui-token": _PAGE_UI_TOKEN}
 
 
 @pytest.fixture(autouse=True)
@@ -213,13 +216,13 @@ def test_update_plugins_route(monkeypatch, tmp_path, temp_home):
     body = r.json()
     assert body["ok"] is True
     by = {x["runtime"]: x for x in body["results"]}
-    assert by["opencode"] == {"runtime": "opencode", "before_version": "1.2.0", "after_version": "1.3.0", "status": "updated"}
+    assert by["opencode"] == {"runtime": "opencode", "before_version": "1.2.0", "after_version": "1.3.1", "status": "updated"}
     assert by["hermes"]["status"] == "current"
     assert by["cursor"] == {"runtime": "cursor", "before_version": None, "after_version": None, "status": "not installed"}
-    assert json.loads((oc / "package.json").read_text())["version"] == "1.3.0"
+    assert json.loads((oc / "package.json").read_text())["version"] == "1.3.1"
     assert not hooks_cursor.STAGING_DIR.exists(), "a plugin that was not installed got installed"
     status = client.get("/api/hooks/opencode/status").json()
-    assert status["update_available"] is False and status["installed_version"] == "1.3.0"
+    assert status["update_available"] is False and status["installed_version"] == "1.3.1"
 
 
 def test_update_plugins_route_needs_the_page_origin():
@@ -260,19 +263,72 @@ def test_staged_but_removed_or_disabled_in_the_harness_is_skipped(monkeypatch, t
     assert not hooks_cursor.CURSOR_PLUGIN_DIR.exists()
 
 
-def test_claude_code_needs_its_cache_and_enabled(monkeypatch, temp_home):
+def test_claude_code_update_needs_its_cache_and_enabled(monkeypatch, temp_home):
+    """Installed follows the staged files (as /status reports it); an update
+    is offered only when Claude Code has the plugin in its cache and enabled."""
     from securevector.app.server.routes import hooks_claude_code as cc
     staging = temp_home / ".securevector" / "staging" / "claude-code-plugin"
     monkeypatch.setattr(cc, "STAGING_DIR", staging)
     _hooks_common.stage_files(staging_dir=staging, source_dir=cc.BUNDLED_PLUGIN_DIR, files=cc.PLUGIN_FILES, substitutions={})
+    (staging / "hooks" / "pre-tool-use.js").write_text("old\n")
     monkeypatch.setattr(cc, "_claude_install_path", lambda: None)
     monkeypatch.setattr(cc, "_is_enabled_in_claude_settings", lambda: True)
-    assert cc._update_state()["installed"] is False
+    st = cc._update_state()
+    assert st["installed"] is True and st["update_available"] is False
     monkeypatch.setattr(cc, "_claude_install_path", lambda: staging)
     monkeypatch.setattr(cc, "_is_enabled_in_claude_settings", lambda: False)
-    assert cc._update_state()["installed"] is False
+    assert cc._update_state()["update_available"] is False
     monkeypatch.setattr(cc, "_is_enabled_in_claude_settings", lambda: True)
-    assert cc._update_state()["installed"] is True
+    assert cc._update_state()["update_available"] is True
+    (staging / "hooks" / "hooks.json").unlink()
+    assert cc._update_state()["installed"] is False
+
+
+def _claude_temp_paths(monkeypatch, cc, home):
+    plugins = home / ".claude" / "plugins"
+    plugins.mkdir(parents=True)
+    monkeypatch.setattr(cc, "SECUREVECTOR_DIR", home / ".securevector")
+    monkeypatch.setattr(cc, "STAGING_DIR", home / ".securevector" / "staging" / "claude-code-plugin")
+    monkeypatch.setattr(cc, "CLAUDE_PLUGINS_DIR", plugins)
+    monkeypatch.setattr(cc, "CLAUDE_INSTALLED_PLUGINS_JSON", plugins / "installed_plugins.json")
+    monkeypatch.setattr(cc, "CLAUDE_KNOWN_MARKETPLACES_JSON", plugins / "known_marketplaces.json")
+    monkeypatch.setattr(cc, "CLAUDE_PLUGIN_CACHE_ROOT", plugins / "cache")
+    monkeypatch.setattr(cc, "CLAUDE_SETTINGS_JSON", home / ".claude" / "settings.json")
+    monkeypatch.setattr(cc.mcp_registration, "register", lambda *_a, **_k: False)
+
+
+@pytest.mark.parametrize("with_settings", [False, True])
+def test_claude_code_status_all_agrees_with_its_status_route(monkeypatch, temp_home, with_settings):
+    """The app's own installer, in a home where Claude Code has not written
+    settings.json yet, leaves the plugin in Claude's cache but not enabled.
+    The status route calls that installed; status-all must say the same and
+    carry the version, or the Connect Agents card shows no version."""
+    from securevector.app.server.routes import hooks_claude_code as cc
+    _claude_temp_paths(monkeypatch, cc, temp_home)
+    if with_settings:
+        (temp_home / ".claude" / "settings.json").write_text("{}")
+    res = asyncio.run(cc.install_plugin())
+    assert res.ok and res.auto_installed
+    route = asyncio.run(cc.plugin_status())
+    row = next(p for p in hooks_updates.plugin_states() if p["runtime"] == "claude-code")
+    assert route.installed is True
+    assert row["installed"] is route.installed
+    assert row["installed_version"] == route.installed_version == row["bundled_version"]
+    assert row["files_current"] is True and row["update_available"] is False
+
+
+def test_claude_code_update_never_reenables_a_disabled_plugin(monkeypatch, temp_home):
+    """Installed but turned off in Claude Code: shown as installed, never
+    offered an update (an update would enable it again)."""
+    from securevector.app.server.routes import hooks_claude_code as cc
+    _claude_temp_paths(monkeypatch, cc, temp_home)
+    asyncio.run(cc.install_plugin())
+    (cc.STAGING_DIR / "hooks" / "pre-tool-use.js").write_text("old\n")
+    monkeypatch.setattr(cc, "_is_enabled_in_claude_settings", lambda: False)
+    st = cc._update_state()
+    assert st["installed"] is True and st["update_available"] is False
+    monkeypatch.setattr(cc, "_is_enabled_in_claude_settings", lambda: True)
+    assert cc._update_state()["update_available"] is True
 
 
 @pytest.mark.parametrize("mod_name,dir_attr", [("hooks_cursor", "CURSOR_PLUGIN_DIR"), ("hooks_antigravity", "ANTIGRAVITY_PLUGIN_DIR")])
@@ -309,7 +365,7 @@ def test_startup_log_names_stale_plugins(monkeypatch, tmp_path, temp_home, caplo
     with caplog.at_level("INFO", logger=hooks_updates.logger.name):
         hooks_updates.log_stale_plugins()
     lines = [r.getMessage() for r in caplog.records if "Plugin updates available" in r.getMessage()]
-    assert lines == ["Plugin updates available: opencode 1.2.0 -> 1.3.0. "
+    assert lines == ["Plugin updates available: opencode 1.2.0 -> 1.3.1. "
                      "Run securevector-app --update-plugins or use Connect Agents."]
 
 

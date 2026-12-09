@@ -533,7 +533,7 @@ const GettingStartedPage = {
         blockBox.style.cssText = 'padding: 14px; background: var(--bg-secondary); border-radius: 8px; border-left: 3px solid var(--danger, #ef4444);';
         const blockTitle = document.createElement('div');
         blockTitle.style.cssText = 'font-weight: 700; font-size: 13px; color: var(--text-primary); margin-bottom: 4px;';
-        blockTitle.textContent = 'Block Mode (Default)';
+        blockTitle.textContent = 'Block Mode';
         blockBox.appendChild(blockTitle);
         const blockDesc = document.createElement('div');
         blockDesc.style.cssText = 'font-size: 12px; color: var(--text-secondary); line-height: 1.4;';
@@ -545,7 +545,7 @@ const GettingStartedPage = {
         logBox.style.cssText = 'padding: 14px; background: var(--bg-secondary); border-radius: 8px; border-left: 3px solid var(--accent-primary);';
         const logTitle = document.createElement('div');
         logTitle.style.cssText = 'font-weight: 700; font-size: 13px; color: var(--text-primary); margin-bottom: 4px;';
-        logTitle.textContent = 'Log Mode';
+        logTitle.textContent = 'Log Mode (default)';
         logBox.appendChild(logTitle);
         const logDesc = document.createElement('div');
         logDesc.style.cssText = 'font-size: 12px; color: var(--text-secondary); line-height: 1.4;';
@@ -625,18 +625,18 @@ const GettingStartedPage = {
         const grid = document.createElement('div');
         grid.style.cssText = 'display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 12px;';
 
-        // Block mode (default)
+        // Block Mode (off by default)
         const blockBox = document.createElement('div');
         blockBox.style.cssText = 'padding: 14px; background: var(--bg-secondary); border-radius: 8px; border-left: 3px solid var(--danger, #ef4444);';
 
         const blockTitle = document.createElement('div');
         blockTitle.style.cssText = 'font-weight: 700; font-size: 13px; color: var(--text-primary); margin-bottom: 4px;';
-        blockTitle.textContent = 'Block Mode (Default)';
+        blockTitle.textContent = 'Block Mode';
         blockBox.appendChild(blockTitle);
 
         const blockDesc = document.createElement('div');
         blockDesc.style.cssText = 'font-size: 12px; color: var(--text-secondary); line-height: 1.4;';
-        blockDesc.textContent = 'Threats are actively blocked. Input threats are stopped before reaching the LLM. Output threats are stopped before reaching the client. All threats are still logged.';
+        blockDesc.textContent = 'Blocks threats in proxy traffic, input and output. All threats are still logged.';
         blockBox.appendChild(blockDesc);
         grid.appendChild(blockBox);
 
@@ -646,7 +646,7 @@ const GettingStartedPage = {
 
         const logTitle = document.createElement('div');
         logTitle.style.cssText = 'font-weight: 700; font-size: 13px; color: var(--text-primary); margin-bottom: 4px;';
-        logTitle.textContent = 'Log Mode';
+        logTitle.textContent = 'Log Mode (default)';
         logBox.appendChild(logTitle);
 
         const logDesc = document.createElement('div');
@@ -1010,7 +1010,7 @@ const GettingStartedPage = {
 
         const actDesc = document.createElement('p');
         actDesc.style.cssText = 'color: var(--text-secondary); margin: 0 0 12px 0; font-size: 13px; line-height: 1.5;';
-        actDesc.textContent = 'Every tool call the agent makes is recorded on the Tool Activity tab. The action column reflects the combined decision of the tool\u2019s permission policy and whether block mode is enabled.';
+        actDesc.textContent = 'Every tool call the agent makes is recorded on the Tool Activity tab. The action column reflects the combined decision of the tool\u2019s permission policy and whether Block Mode is on.';
         activityAnchor.appendChild(actDesc);
 
         // Behavior table
@@ -1018,7 +1018,7 @@ const GettingStartedPage = {
         table.style.cssText = 'width: 100%; border-collapse: collapse; margin-bottom: 14px; font-size: 12px;';
         const thead = document.createElement('thead');
         const thr = document.createElement('tr');
-        ['Tool policy', 'Block mode', 'Recorded action', 'What actually happens'].forEach(h => {
+        ['Tool policy', 'Block Mode', 'Recorded action', 'What actually happens'].forEach(h => {
             const th = document.createElement('th');
             th.style.cssText = 'text-align: left; padding: 8px 10px; background: var(--bg-tertiary); border-bottom: 1px solid var(--border-default); color: var(--text-primary); font-weight: 600;';
             th.textContent = h;
@@ -1064,8 +1064,8 @@ const GettingStartedPage = {
         const qgUl = document.createElement('ul');
         qgUl.style.cssText = 'margin: 6px 0 0 18px; padding: 0;';
         [
-            'Want a passive audit trail without changing agent behavior? Keep block mode OFF: everything gets captured as log_only or allow.',
-            'Want hard enforcement? Turn block mode ON and start the proxy: block policies start rejecting tool calls at the proxy layer.',
+            'Want a passive audit trail without changing agent behavior? Keep Block Mode OFF: everything gets captured as log_only or allow.',
+            'Want hard enforcement? Turn Block Mode ON and start the proxy: block policies start rejecting tool calls at the proxy layer.',
             'SecureVector ships 66 essential tool definitions (54 default to block). Custom tools can be added per project on the Tool Permissions page.',
         ].forEach(t => {
             const li = document.createElement('li');
@@ -2506,7 +2506,7 @@ const GettingStartedPage = {
             ['Cursor', 'guide-cursor'], ['OpenCode', 'guide-opencode'], ['Antigravity', 'guide-antigravity'],
             ['OpenClaw / ClawdBot', 'guide-openclaw']]);
         group('Frameworks and Python', [['Python @guard', 'proxy-python'], ['LangChain, LangGraph, CrewAI, Hermes', 'guide-frameworks']]);
-        group('Proxies', [['n8n', 'proxy-n8n'], ['Ollama', 'proxy-ollama']]);
+        group('No plugin or SDK', [['n8n', 'proxy-n8n'], ['LLM proxy', 'proxy-ollama']]);
         group('Start here', [['Connect Agents', 'guide-connect-agents']]);
         return frag;
     },

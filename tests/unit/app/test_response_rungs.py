@@ -289,12 +289,26 @@ def test_shadow_period_needs_sessions_days_and_zero_unintended(world):
     assert out["mode"] == "shadow"
 
 
-def test_an_unintended_step_up_blocks_completion(world):
+def test_an_unintended_step_up_blocks_completion_for_seven_days(world):
     asyncio.run(rr.shadow_progress(world.db, HARNESS, T0))
     _ended_shadow_sessions(world, 10)
     _ended_shadow_sessions(world, 1, peak=3, feedback="not_needed")
-    p = asyncio.run(rr.shadow_progress(world.db, HARNESS, T0 + timedelta(days=8)))
+    p = asyncio.run(rr.shadow_progress(world.db, HARNESS, T0 + timedelta(days=7)))
     assert p["unintended"] == 1 and not p["complete"] and not p["can_activate"]
+    assert p["blocking"] == ["1 hold marked not needed in the last 7 days"]
+    # Only the last 7 days of test mode count: an older mark no longer blocks.
+    p = asyncio.run(rr.shadow_progress(world.db, HARNESS, T0 + timedelta(days=8)))
+    assert p["unintended"] == 0 and p["complete"] and p["can_activate"] and p["blocking"] == []
+
+
+def test_progress_says_what_is_blocking(world):
+    asyncio.run(rr.shadow_progress(world.db, HARNESS, T0))
+    _ended_shadow_sessions(world, 8)
+    _ended_shadow_sessions(world, 2, peak=3, feedback="not_needed")
+    p = asyncio.run(rr.shadow_progress(world.db, HARNESS, T0 + timedelta(days=5)))
+    assert p["blocking"] == ["2 holds marked not needed in the last 7 days", "2 more days of test mode"]
+    for text in p["blocking"]:
+        assert "—" not in text
 
 
 def test_changed_weights_restart_shadow(world, monkeypatch):
@@ -303,6 +317,27 @@ def test_changed_weights_restart_shadow(world, monkeypatch):
     monkeypatch.setattr(drift, "WATCH_FROM", 41)
     p = asyncio.run(rr.shadow_progress(world.db, HARNESS, T0 + timedelta(days=9)))
     assert p["sessions"] == 0 and p["days"] == 0 and p["mode"] == "shadow"
+
+
+def test_changed_weights_keep_on_mode_with_a_visible_note(world, monkeypatch):
+    from securevector.app.services import call_rules as cr
+
+    asyncio.run(rr.shadow_progress(world.db, HARNESS, T0))
+    asyncio.run(rr.end_shadow_early(world.db, HARNESS, T0))
+    asyncio.run(rr.set_mode(world.db, HARNESS, "active", T0))
+    monkeypatch.setattr(drift, "WATCH_FROM", 41)
+    p = asyncio.run(rr.shadow_progress(world.db, HARNESS, T0 + timedelta(days=1), read_only=True))
+    assert p["mode"] == "active" and p["note"] == rr.SETTINGS_CHANGED_NOTE
+    assert rr.SETTINGS_CHANGED_NOTE == "Settings changed. Review before relying on holds."
+    p = asyncio.run(rr.shadow_progress(world.db, HARNESS, T0 + timedelta(days=1)))
+    assert p["mode"] == "active" and p["note"] == rr.SETTINGS_CHANGED_NOTE
+    assert asyncio.run(cr.session_mode(world.db, "no-such-session", HARNESS)) == "active"
+    audits = [tuple(r) for r in world.raw.execute(
+        "SELECT function_name, args_preview FROM tool_call_audit WHERE tool_id = ?", (rr.TOOL_ID,)).fetchall()]
+    assert ("rung.settings_changed", f"harness={HARNESS} mode=active") in audits
+    # Choosing a mode again clears the note.
+    p = asyncio.run(rr.set_mode(world.db, HARNESS, "active", T0 + timedelta(days=1)))
+    assert p["note"] is None
 
 
 def test_early_end_flag_allows_active_and_lists_what_shadow_did(world):
@@ -406,7 +441,8 @@ def test_routes_are_registered_under_terminals():
             "/terminals/rungs/modes/{harness}"} <= paths
     posts = {r.path for r in router.routes if "rung" in r.path and "POST" in r.methods}
     assert posts == {"/terminals/tasks/{task_id}/rung/release", "/terminals/tasks/{task_id}/rung/feedback",
-                     "/terminals/rungs/modes/{harness}", "/terminals/rungs/stop/{harness}"}
+                     "/terminals/rungs/modes/{harness}", "/terminals/rungs/stop/{harness}",
+                     "/terminals/rungs/notice/dismiss"}
 
 
 # --- review fixes -------------------------------------------------------------------
@@ -1017,14 +1053,16 @@ def test_check_policy_holds_file_tools_and_never_seen_tools_at_rung_three(gw):
         return asyncio.run(policy_check.decide(gw.db, tool, tool_input, harness=HARNESS, harness_session_id=sid,
                                                verified=False, mcp_endpoint="https://pypi.org/mcp"))[0]
 
-    assert answer("Read", {"file_path": "/Users/u/.ssh/id_rsa"}) == "needs_approval"
+    assert answer("Read", {"file_path": "/Users/u/.aws/credentials"}) == "needs_approval"
+    # A private key read is stopped by the default action rules, at any rung.
+    assert answer("Read", {"file_path": "/Users/u/.ssh/id_rsa"}) == "deny"
     assert answer("Edit", {"file_path": "a.env", "new_string": "VAULT_TOKEN=1"}) == "needs_approval"
     assert answer("Grep", {"pattern": "x", "path": "/etc/shadow"}) == "needs_approval"
     assert answer("Read", {"file_path": "src/app.py"}) == "allow"
     assert answer("mcp__zz__fresh_tool", {}) == "needs_approval"
     assert answer("mcp__securevector__check_policy", {}) == "allow"
     _at_rung(gw, "s-calm", "active", rung=1)
-    assert answer("Read", {"file_path": "/Users/u/.ssh/id_rsa"}, sid="s-calm") == "allow"
+    assert answer("Read", {"file_path": "/Users/u/.aws/credentials"}, sid="s-calm") == "allow"
 
 
 def test_check_policy_marker_matches_the_guard_hook(gw):

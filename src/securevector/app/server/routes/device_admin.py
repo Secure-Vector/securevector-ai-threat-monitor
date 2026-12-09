@@ -32,7 +32,8 @@ import logging
 import os as _os
 from typing import List, Optional
 
-from fastapi import APIRouter, HTTPException, Header, Request
+from fastapi import APIRouter, HTTPException, Header, Request, Depends
+from securevector.app.server.routes._person import person_confirmed
 
 from securevector.app.services import decisions
 from pydantic import BaseModel
@@ -60,14 +61,21 @@ class DeviceIdResetResponse(BaseModel):
     message: str
 
 
-@router.post("/system/device-id/reset", response_model=DeviceIdResetResponse)
+def reset_device_identity() -> tuple:
+    """(new device id, enrolled credentials cleared). Used by the reset
+    route and by `securevector-app --reset-device-id`."""
+    new_id = force_reset_device_id()
+    return new_id, clear_enrolled_credentials()
+
+
+@router.post("/system/device-id/reset", response_model=DeviceIdResetResponse, dependencies=[Depends(person_confirmed)])
 async def reset_device_id() -> DeviceIdResetResponse:
     """
     Erase the local device_id cache, generate a fresh one, and clear any
     existing enrolled credentials. Caller must re-enroll afterwards.
     """
     try:
-        new_id = force_reset_device_id()
+        new_id, enrolled_cleared = reset_device_identity()
     except Exception as exc:  # noqa: BLE001
         logger.error("Device-id reset failed: %s", exc)
         raise HTTPException(
@@ -75,7 +83,6 @@ async def reset_device_id() -> DeviceIdResetResponse:
             detail={"error": "device_id_reset_failed", "message": str(exc)},
         ) from exc
 
-    enrolled_cleared = clear_enrolled_credentials()
     logger.info(
         "Device-id reset: new=%s enrolled_cleared=%s",
         new_id,
@@ -344,7 +351,7 @@ async def policy_sync_policies() -> PolicySyncPoliciesResponse:
 # ---------------------------------------------------------------------------
 
 
-@router.post("/v1/policy-sync/refresh", response_model=PolicySyncRefreshResponse)
+@router.post("/v1/policy-sync/refresh", response_model=PolicySyncRefreshResponse, dependencies=[Depends(person_confirmed)])
 async def policy_sync_refresh() -> PolicySyncRefreshResponse:
     """
     Force one sync iteration immediately. Used by the "Sync now" button on

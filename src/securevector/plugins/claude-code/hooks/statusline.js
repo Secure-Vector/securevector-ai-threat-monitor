@@ -52,7 +52,7 @@ const { spawn } = require('child_process');
 // SECUREVECTOR_URL, so the statusline stayed pointed at the local app while
 // the rest of the plugin followed a self-host engine), and it names a host
 // that is not this machine before anything is requested from it.
-const { resolveBaseUrl } = require('../lib/client.js');
+const { resolveBaseUrl, readGuardUnreachable } = require('../lib/client.js');
 
 const BASE_URL = resolveBaseUrl();
 
@@ -331,6 +331,13 @@ function buildLine(stats, tokens, timeline) {
 
 async function statuslineMain() {
   await drainStdin();
+
+  // The last decision request did not reach the app: say so instead of
+  // showing counts that stopped updating.
+  if (readGuardUnreachable()) {
+    process.stdout.write('Guard not reachable\n');
+    return;
+  }
 
   // Fast endpoints: from the shared cache, else fetched. Sequential because the
   // local app's single uvicorn worker serialises requests; sequential

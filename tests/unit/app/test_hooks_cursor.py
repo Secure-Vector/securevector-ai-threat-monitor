@@ -28,7 +28,10 @@ from securevector.app.server.routes import hooks_cursor as mod
 # origin could POST them and remove a Guard the product had installed. These
 # tests therefore present what the app's own page presents. Reads are
 # unchanged and still need nothing.
-PAGE_HEADERS = {"host": "127.0.0.1:8741", "origin": "http://127.0.0.1:8741"}
+from securevector.app.server.routes.jit_access import _UI_TOKEN as _PAGE_UI_TOKEN  # noqa: E402
+
+# The page attaches the per-run UI token to plugin install and removal.
+PAGE_HEADERS = {"host": "127.0.0.1:8741", "origin": "http://127.0.0.1:8741", "x-sv-ui-token": _PAGE_UI_TOKEN}
 
 
 
@@ -37,6 +40,7 @@ EXPECTED_FILES = set(mod.PLUGIN_FILES)
 EXPECTED_EVENTS = {
     "sessionStart",
     "sessionEnd",
+    "preToolUse",
     "beforeShellExecution",
     "beforeMCPExecution",
     "afterShellExecution",

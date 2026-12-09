@@ -37,29 +37,35 @@ _PRE_CAP_DEPTH = 6
 _NAME_MAX = 200
 _REQUEST_ID_MAX = 64
 
-# The secret patterns the OpenCode plugin masks (plugins/opencode/lib/redact.js).
+# Mirrors the pattern table in plugins/opencode/lib/redact.js, entry for entry
+# (a test counts them); keep the two in step.
 _SECRET_PATTERNS = [
-    re.compile(r"\bsk-proj-[A-Za-z0-9_-]{20,}"),
-    re.compile(r"\bsk_(?:live|test)_[A-Za-z0-9]{20,}\b"),
-    re.compile(r"(?:sk|pk)-[A-Za-z0-9_-]{20,}"),
-    re.compile(r"\bgh[pousr]_[A-Za-z0-9]{20,}\b"),
-    re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
-    re.compile(r"\b(?:aws_secret_access_key\s*[:=]\s*['\"]?)[A-Za-z0-9/+=]{40}\b", re.IGNORECASE),
-    re.compile(r"eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"),
-    re.compile(
-        r"-----BEGIN (?:RSA |EC |DSA |OPENSSH |ENCRYPTED |PGP )?PRIVATE KEY-----[\s\S]{1,8192}?"
-        r"-----END (?:RSA |EC |DSA |OPENSSH |ENCRYPTED |PGP )?PRIVATE KEY-----"
-    ),
-    re.compile(
-        r"([\"']?(?:password|secret|token|api[_-]?key|bearer|auth[_-]?token|access[_-]?token|client[_-]?secret)"
-        r"[\"']?\s*[:=]\s*[\"']?)[^\"'\s,}\]]{6,}",
-        re.IGNORECASE,
-    ),
-    re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}"),
-    re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b"),
-    re.compile(r"\bnpm_[A-Za-z0-9]{36}\b"),
-    re.compile(r"\bglpat-[A-Za-z0-9_-]{20,}"),
-    re.compile(r"\bSG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}"),
+    re.compile(r'''(?<![A-Za-z0-9])sk-ant-[A-Za-z0-9_-]{16,}'''),
+    re.compile(r'''(?<![A-Za-z0-9])sk-(?:proj|svcacct|admin)-[A-Za-z0-9_-]{16,}'''),
+    re.compile(r'''sk-[A-Za-z0-9]{20,}'''),
+    re.compile(r'''(?<![A-Za-z0-9])pk-[A-Za-z0-9_-]{20,}'''),
+    re.compile(r'''(?<![A-Za-z0-9])(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}'''),
+    re.compile(r'''(?<![A-Za-z0-9])whsec_[A-Za-z0-9]{16,}'''),
+    re.compile(r'''(?<![A-Za-z0-9])gh[pousr]_[A-Za-z0-9]{20,}'''),
+    re.compile(r'''(?<![A-Za-z0-9])github_pat_[A-Za-z0-9_]{22,}'''),
+    re.compile(r'''(?<![A-Za-z0-9])glpat-[A-Za-z0-9_-]{20,}'''),
+    re.compile(r'''(?<![A-Za-z0-9])xox[baprs]-[A-Za-z0-9-]{10,}'''),
+    re.compile(r'''(?<![A-Za-z0-9])xapp-[A-Za-z0-9-]{10,}'''),
+    re.compile(r'''(?<![A-Za-z0-9])(?:AKIA|ASIA)[A-Z0-9]{16}'''),
+    re.compile(r'''(\baws_secret_access_key["']?\s*[:=]\s*["']?)[A-Za-z0-9/+=]{40}''', re.IGNORECASE),
+    re.compile(r'''(?<![A-Za-z0-9])AIza[0-9A-Za-z_-]{35}'''),
+    re.compile(r'''(?<![A-Za-z0-9])ya29\.[A-Za-z0-9_-]{20,}'''),
+    re.compile(r'''(?<![A-Za-z0-9])hf_[A-Za-z0-9]{30,}'''),
+    re.compile(r'''(?<![A-Za-z0-9])npm_[A-Za-z0-9]{30,}'''),
+    re.compile(r'''(?<![A-Za-z0-9])pypi-AgE[A-Za-z0-9_-]{20,}'''),
+    re.compile(r'''(?<![A-Za-z0-9])SG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}'''),
+    re.compile(r'''(?<![A-Za-z0-9])SK[0-9a-fA-F]{32}(?![A-Za-z0-9])'''),
+    re.compile(r'''(?<![A-Za-z0-9])do[por]_v1_[a-f0-9]{32,}'''),
+    re.compile(r'''(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}'''),
+    re.compile(r'''(\b(?:proxy-)?authorization["']?\s*[:=]\s*["']?(?:(?:bearer|basic|token|digest)\s+)?)(?![\[*])[^\s"',;}\]]{8,}''', re.IGNORECASE),
+    re.compile(r'''(?<![a-z0-9+.-])([a-z][a-z0-9+.-]{1,20}://[^\s:/@"'<>]{1,128}:)[^\s/@"'<>]{1,256}(?=@)''', re.IGNORECASE),
+    re.compile(r'''-----BEGIN (?:RSA |EC |DSA |OPENSSH |ENCRYPTED |PGP )?PRIVATE KEY-----(?:[^-]|-(?!----)){0,16384}?-----END (?:RSA |EC |DSA |OPENSSH |ENCRYPTED |PGP )?PRIVATE KEY-----'''),
+    re.compile(r'''(["']?(?:password|passwd|secret|token|api[_-]?key|apikey|bearer|auth[_-]?token|access[_-]?token|client[_-]?secret)["']?\s*[:=]\s*["']?)(?![\[*])[^"'\s,}\]]{6,}''', re.IGNORECASE),
 ]
 
 

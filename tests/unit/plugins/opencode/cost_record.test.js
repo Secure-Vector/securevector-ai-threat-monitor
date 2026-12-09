@@ -41,5 +41,5 @@ test('the plugin posts each finished message once and exports only the plugin', 
   const src = fs.readFileSync(path.join(ROOT, 'index.js'), 'utf8');
   assert.match(src, /if \(event\.type === 'message\.updated'\) \{[\s\S]*?costRecordFromMessage\(info\);[\s\S]*?!costed\.has\(info\.id\)[\s\S]*?postJsonAndForget\(`\$\{baseUrl\}\/api\/costs\/track`, body\);/);
   // OpenCode calls every export as a plugin, so the helper lives in lib/.
-  assert.deepEqual([...src.matchAll(/^export .*/gm)].map(m => m[0]), ['export const SecureVectorGuard = async ({ client }) => {', 'export default SecureVectorGuard;']);
+  assert.deepEqual([...src.matchAll(/^export .*/gm)].map(m => m[0]), ['export const SecureVectorGuard = async ({ client, directory, worktree }) => {', 'export default SecureVectorGuard;']);
 });

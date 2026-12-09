@@ -38,7 +38,13 @@ _DURATION_MINUTES = {"15m": 15, "1h": 60}
 # retried within this window. Stored as duration 'session' (the column's
 # fixed vocabulary) with call_fingerprint set; reads report it as 'once'.
 ONCE = "once"
-ONCE_MINUTES = 15
+ONCE_MINUTES = 10
+
+# A request from a session the app did not launch. Its only grant is
+# "Allow once"; it has its own pending limits (services.terminal_holds) and
+# never counts against the app-launched sessions' queue.
+ORIGIN_TERMINAL = "terminal"
+ONCE_ONLY_ERROR = "Only Allow once is available for a terminal session request."
 
 
 def _shape(row) -> Optional[dict]:
@@ -87,11 +93,14 @@ class JitAccessRepository:
         call_fingerprint: Optional[str] = None,
         call_preview: Optional[str] = None,
         held_by: Optional[str] = None,
+        per_call: bool = False,
+        origin: Optional[str] = None,
     ) -> Optional[dict]:
         """File a new pending request.
 
         Returns the created row, the existing pending duplicate (idempotent
-        per tool+runtime+session), or None when the pending queue is full.
+        per tool+runtime+session, or per tool+runtime+session+call with
+        ``per_call``), or None when the pending queue is full.
         """
         if not trace_id and session_id:
             # Hooks file a hold with the runtime session id only. Derive the
@@ -99,19 +108,28 @@ class JitAccessRepository:
             # its run locally and in Fleet (which joins approvals by trace).
             from securevector.app.utils.trace_id import derive_trace_id
             trace_id = derive_trace_id(runtime_kind, session_id)
-        dup = await self.db.fetch_one(
-            "SELECT * FROM jit_access_requests WHERE status = 'pending' "
-            "AND tool_id = ? AND COALESCE(runtime_kind,'') = COALESCE(?,'') "
-            "AND COALESCE(session_id,'') = COALESCE(?,'')",
-            (tool_id, runtime_kind, session_id),
-        )
+        if per_call and call_fingerprint:
+            dup = await self.db.fetch_one(
+                "SELECT * FROM jit_access_requests WHERE status = 'pending' "
+                "AND tool_id = ? AND COALESCE(runtime_kind,'') = COALESCE(?,'') "
+                "AND COALESCE(session_id,'') = COALESCE(?,'') AND call_fingerprint = ?",
+                (tool_id, runtime_kind, session_id, call_fingerprint),
+            )
+        else:
+            dup = await self.db.fetch_one(
+                "SELECT * FROM jit_access_requests WHERE status = 'pending' "
+                "AND tool_id = ? AND COALESCE(runtime_kind,'') = COALESCE(?,'') "
+                "AND COALESCE(session_id,'') = COALESCE(?,'')",
+                (tool_id, runtime_kind, session_id),
+            )
         if dup:
             return dict(dup)
 
-        row = await self.db.fetch_one(
+        # Terminal requests have their own limits, checked before filing.
+        row = None if origin == ORIGIN_TERMINAL else await self.db.fetch_one(
             "SELECT COUNT(*) AS n FROM jit_access_requests WHERE status = 'pending' "
-            "AND tool_id NOT LIKE ?",
-            (f"{EGRESS_TOOL_PREFIX}%",),
+            "AND tool_id NOT LIKE ? AND COALESCE(origin,'') != ?",
+            (f"{EGRESS_TOOL_PREFIX}%", ORIGIN_TERMINAL),
         )
         if row and row["n"] >= MAX_PENDING_REQUESTS:
             logger.warning("JIT request rejected: pending queue full (%s)", row["n"])
@@ -122,10 +140,10 @@ class JitAccessRepository:
         await self.db.execute(
             "INSERT INTO jit_access_requests "
             "(id, tool_id, function_name, runtime_kind, session_id, trace_id, "
-            " justification, rule_source, call_fingerprint, call_preview, held_by) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            " justification, rule_source, call_fingerprint, call_preview, held_by, origin) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (rid, tool_id, function_name, runtime_kind, session_id, trace_id,
-             just, rule_source, call_fingerprint, call_preview, held_by),
+             just, rule_source, call_fingerprint, call_preview, held_by, origin),
         )
         return await self.get_request(rid)
 
@@ -246,6 +264,18 @@ class JitAccessRepository:
             return None  # denied / expired — nothing to grant
         if duration not in ("15m", "1h", "session", ONCE):
             raise ValueError(f"invalid duration: {duration}")
+        # Every decision path (the page, the Agent Sessions inbox, remote
+        # approval and cloud decisions) reaches this rule.
+        if req.get("origin") == ORIGIN_TERMINAL and duration != ONCE:
+            raise ValueError(ONCE_ONLY_ERROR)
+        if req.get("origin") == ORIGIN_TERMINAL:
+            # Only where a person can be asked on screen (no caller path can
+            # approve one on an install without that).
+            from securevector.app.services import confirmations
+            from securevector.app.services.terminal_holds import NO_PERSON_CHANNEL
+
+            if not confirmations.has_person_channel():
+                raise ValueError(NO_PERSON_CHANNEL)
         # "Allow once" binds to one exact call, so it is only offered where
         # the server held that call with its arguments and recorded their
         # fingerprint. A request filed from a tool name alone cannot be
@@ -421,7 +451,7 @@ class JitAccessRepository:
         if not session_id or not call_fingerprint or not tool_id:
             return None
         row = await self.db.fetch_one(
-            "SELECT g.id, g.request_id, r.held_by FROM jit_access_grants g "
+            "SELECT g.id, g.request_id, r.held_by, r.origin FROM jit_access_grants g "
             "JOIN jit_access_requests r ON r.id = g.request_id "
             "WHERE g.call_fingerprint = ? "
             "AND g.session_id = ? AND lower(g.tool_id) = lower(?) "

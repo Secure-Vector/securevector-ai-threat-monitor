@@ -104,6 +104,9 @@ class EgressContext:
     known_hosts: frozenset = frozenset()
     # The local app's own port, so its loopback traffic is never self-matched.
     local_app_port: Optional[int] = None
+    # The app's LLM proxy port (default: the app's port + 1); a shell call
+    # to it is stopped like one to the app's port.
+    local_proxy_port: Optional[int] = None
     runtime_kind: Optional[str] = None
     session_id: Optional[str] = None
     # Hosts a human approved for THIS session and harness, {host: grant id}.
@@ -664,6 +667,60 @@ def self_control_verdict(texts, app_port: Optional[int] = None) -> Optional[Egre
     return None
 
 
+def _own_port_verdict(tool_name: str, tool_input, ctx) -> Optional[EgressVerdict]:
+    """The stop for a shell command that addresses the app's own port or
+    its proxy port (see own_port.py); None for any other call."""
+    from .own_port import own_port_call
+
+    lowered = (tool_name or "").strip().lower()
+    if lowered.startswith("mcp__") or lowered in ("webfetch", "websearch") or not isinstance(tool_input, dict):
+        return None
+    port = int(ctx.local_app_port or DEFAULT_APP_PORT)
+    ports = {port, int(ctx.local_proxy_port or port + 1)}
+    for key in ("command", "cmd", "script"):
+        text = tool_input.get(key)
+        found = own_port_call(text, ports) if isinstance(text, str) else None
+        if found is None:
+            continue
+        host, hit_port, evidence = found
+        attempt = EgressAttempt(
+            host=host.strip("[]").lower(), operation=UNKNOWN, kind="http", detector="self_control",
+            confidence="PARSED", port=hit_port, evidence=evidence[:160],
+        )
+        return EgressVerdict(
+            action=BLOCK, attempt=attempt, rule_id=SELF_CONTROL_RULE_ID,
+            rule_title="Agent call to the SecureVector control API",
+            severity="critical",
+            reason=("Agents may not call SecureVector's own port; approvals and policy "
+                    "changes are made by a person in the app. Only a plain read of /health is allowed."),
+            promotable=False,
+        )
+    return None
+
+
+def _state_change_to_app(attempts, app_port: Optional[int]) -> Optional[EgressVerdict]:
+    """A block verdict for any request that changes state (POST, PUT,
+    PATCH, DELETE, a body or upload) sent to the app's own port, whatever
+    the route: not a list of paths, so a new or unknown route is covered
+    too. Reads stay allowed (GET to the UI-token route is the path rule's)."""
+    port = int(app_port or DEFAULT_APP_PORT)
+    for a in attempts or []:
+        if a.kind == "http" and a.operation == WRITE and a.port == port:
+            attempt = EgressAttempt(
+                host=a.host or "127.0.0.1", operation=WRITE, kind="http", detector="self_control",
+                confidence="PARSED", port=port, evidence=(a.evidence or "")[:160],
+            )
+            return EgressVerdict(
+                action=BLOCK, attempt=attempt, rule_id=SELF_CONTROL_RULE_ID,
+                rule_title="Agent call to the SecureVector control API",
+                severity="critical",
+                reason=("Agents may not change SecureVector through its own API; "
+                        "changes are made by a person in the app."),
+                promotable=False,
+            )
+    return None
+
+
 def evaluate_tool_call(
     tool_name: str,
     tool_input: Optional[dict] = None,
@@ -709,6 +766,19 @@ def evaluate_tool_call(
             reason=app_page.reason,
         )
 
+    # A shell command that addresses the app's own port (or its proxy port)
+    # on any spelling of this machine is stopped, whatever its tool, method
+    # or route, unless it is a plain read of a public route (own_port.py).
+    # Checked before the "not network capable" exit: `nc`, `/dev/tcp` and
+    # inline code need not look like network use to the extractor.
+    own = _own_port_verdict(tool_name, tool_input, ctx)
+    if own is not None:
+        return EgressEvaluation(
+            action=BLOCK, verdicts=[own], network_capable=True,
+            coverage="Agent call to the SecureVector control API.",
+            reason=own.reason,
+        )
+
     if not extraction.network_capable:
         return EgressEvaluation(action=ALLOW, network_capable=False)
 
@@ -717,6 +787,8 @@ def evaluate_tool_call(
     # promotable.
     self_call = self_control_verdict(
         _network_texts(tool_name, tool_input, mcp_endpoint), ctx.local_app_port)
+    if self_call is None:
+        self_call = _state_change_to_app(extraction.attempts, ctx.local_app_port)
     if self_call is not None:
         return EgressEvaluation(
             action=BLOCK, verdicts=[self_call], network_capable=True,

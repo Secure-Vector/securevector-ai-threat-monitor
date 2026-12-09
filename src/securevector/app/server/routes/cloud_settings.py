@@ -11,7 +11,8 @@ import logging
 from datetime import datetime
 from typing import Optional
 
-from fastapi import APIRouter, HTTPException, Header, Request
+from fastapi import APIRouter, HTTPException, Header, Request, Depends
+from securevector.app.server.routes._person import person_confirmed, person_token
 from pydantic import BaseModel, Field
 
 from securevector.app.database.connection import get_database
@@ -42,6 +43,7 @@ class GeneralSettingsResponse(BaseModel):
     retention_days: int = 30
     block_threats: bool = False
     tool_permissions_enabled: bool = True
+    action_protection_enabled: bool = True
     guardian_ml_enabled: bool = True
     # Local-only analysis ("EU residency mode") — prompts never leave the device.
     # Default ON; a future cloud enrollment policy can hard-lock it (residency_locked).
@@ -67,6 +69,7 @@ class GeneralSettingsUpdate(BaseModel):
     retention_days: Optional[int] = None
     block_threats: Optional[bool] = None
     tool_permissions_enabled: Optional[bool] = None
+    action_protection_enabled: Optional[bool] = None
     guardian_ml_enabled: Optional[bool] = None
     local_only_analysis: Optional[bool] = None
 
@@ -136,6 +139,7 @@ async def get_general_settings() -> GeneralSettingsResponse:
             retention_days=settings.retention_days,
             block_threats=settings.block_threats,
             tool_permissions_enabled=settings.tool_permissions_enabled,
+            action_protection_enabled=settings.action_protection_enabled,
             guardian_ml_enabled=settings.guardian_ml_enabled,
             local_only_analysis=settings.local_only_analysis,
             # Forward-compat: stays False until the cloud enrollment response
@@ -178,6 +182,8 @@ async def update_general_settings(request: GeneralSettingsUpdate, http_request: 
             updates["block_threats"] = request.block_threats
         if request.tool_permissions_enabled is not None:
             updates["tool_permissions_enabled"] = request.tool_permissions_enabled
+        if request.action_protection_enabled is not None:
+            updates["action_protection_enabled"] = request.action_protection_enabled
         if request.guardian_ml_enabled is not None:
             updates["guardian_ml_enabled"] = request.guardian_ml_enabled
         if request.local_only_analysis is not None:
@@ -220,61 +226,9 @@ async def update_general_settings(request: GeneralSettingsUpdate, http_request: 
             except Exception as ce:
                 logger.warning(f"Could not update securevector.yml: {ce}")
 
-        # OpenClaw: auto-start/stop proxy when block_mode is toggled
-        proxy_action = None
-        if "block_threats" in updates:
-            try:
-                from securevector.app.utils.config_file import load_config
-                cfg = load_config()
-                proxy_cfg = cfg.get("proxy", {})
-                integration = proxy_cfg.get("integration", "openclaw")
-
-                if integration in ("openclaw", "clawdbot"):
-                    import securevector.app.server.routes.proxy as _proxy_mod
-
-                    if settings.block_threats:
-                        # block_mode ON → start proxy + patch pi-ai files
-                        proxy_mode = proxy_cfg.get("mode", "multi-provider")
-                        proxy_host = proxy_cfg.get("host", "127.0.0.1")
-                        proxy_port = proxy_cfg.get("port", 8742)
-                        import os as _os
-                        proxy_port = int(_os.environ.get("SV_PROXY_PORT", proxy_port))
-
-                        # Patch pi-ai files before starting proxy
-                        try:
-                            from securevector.app.main import _auto_setup_proxy_multi, _auto_setup_proxy_if_needed
-                            if proxy_mode == "multi-provider":
-                                _auto_setup_proxy_multi()
-                            else:
-                                _auto_setup_proxy_if_needed(integration)
-                        except Exception as pe:
-                            logger.warning(f"Could not patch pi-ai files: {pe}")
-
-                        started = _proxy_mod.auto_start_from_config(
-                            integration=integration,
-                            mode=proxy_mode,
-                            host=proxy_host,
-                            port=proxy_port,
-                            provider=proxy_cfg.get("provider") or None,
-                        )
-                        proxy_action = "started" if started else "start_failed"
-                    else:
-                        # block_mode OFF → stop proxy + revert pi-ai patches
-                        if _proxy_mod._llm_proxy_process is not None or _proxy_mod._proxy_running_in_process:
-                            stop_result = await _proxy_mod.stop_proxy()
-                            proxy_action = stop_result.get("status", "stopped")
-                        else:
-                            # Proxy not running, but still revert patches in case they linger
-                            try:
-                                import asyncio
-                                from securevector.app.main import revert_proxy as _do_revert
-                                loop = asyncio.get_event_loop()
-                                await loop.run_in_executor(None, _do_revert)
-                                proxy_action = "patches_reverted"
-                            except Exception as e:
-                                logger.warning("Could not revert proxy patches when stopping proxy: %s", e)
-            except Exception as e:
-                logger.warning(f"Could not auto-toggle proxy for block_mode: {e}")
+        # Block Mode is a setting the proxy reads per request. Changing it
+        # never starts, stops or patches anything: starting the proxy stays
+        # an explicit action by a person in the app.
 
         response = GeneralSettingsResponse(
             scan_llm_responses=settings.scan_llm_responses,
@@ -282,13 +236,12 @@ async def update_general_settings(request: GeneralSettingsUpdate, http_request: 
             retention_days=settings.retention_days,
             block_threats=settings.block_threats,
             tool_permissions_enabled=settings.tool_permissions_enabled,
+            action_protection_enabled=settings.action_protection_enabled,
             guardian_ml_enabled=settings.guardian_ml_enabled,
             local_only_analysis=settings.local_only_analysis,
             config_file=str(config_path) if config_path else None,
             config_updated=config_updated,
         )
-        if proxy_action:
-            response.proxy_action = proxy_action
         return response
 
     except HTTPException:
@@ -456,7 +409,41 @@ class TrialPollResponse(BaseModel):
     message: Optional[str] = None
 
 
-@router.post("/settings/cloud/trial/start", response_model=TrialStartResponse)
+# The one trial the person started (and confirmed) on this computer: the
+# poll accepts only this device code, until the code's own lifetime or 15
+# minutes, whichever is shorter.
+TRIAL_MAX_S = 15 * 60
+_active_trial: dict = {"code": None, "until": 0.0}
+
+
+def _trial_now() -> float:
+    import time
+
+    return time.monotonic()
+
+
+def _remember_trial(code: str, expires_in: Optional[int]) -> None:
+    life = min(TRIAL_MAX_S, max(0, int(expires_in or 0)) or TRIAL_MAX_S)
+    _active_trial.update(code=code, until=_trial_now() + life)
+
+
+def _forget_trial() -> None:
+    _active_trial.update(code=None, until=0.0)
+
+
+def _require_active_trial(code: str) -> None:
+    import secrets as _secrets
+
+    active = _active_trial.get("code")
+    ok = (bool(active) and _trial_now() < _active_trial.get("until", 0.0)
+          and _secrets.compare_digest(str(code).encode("utf-8", "surrogateescape"), str(active).encode("utf-8")))
+    if not ok:
+        raise HTTPException(status_code=403, detail={
+            "error": "trial_not_started",
+            "message": "Start the cloud trial from the app window, then try again."})
+
+
+@router.post("/settings/cloud/trial/start", response_model=TrialStartResponse, dependencies=[Depends(person_confirmed)])
 async def start_cloud_trial() -> TrialStartResponse:
     """
     One-click cloud trial, step 1: request a device code from the auth
@@ -482,6 +469,7 @@ async def start_cloud_trial() -> TrialStartResponse:
         raise HTTPException(
             status_code=status, detail={"error": exc.code, "message": str(exc)}
         )
+    _remember_trial(grant.device_code, grant.expires_in)
     return TrialStartResponse(
         device_code=grant.device_code,
         user_code=grant.user_code,
@@ -492,7 +480,7 @@ async def start_cloud_trial() -> TrialStartResponse:
     )
 
 
-@router.post("/settings/cloud/trial/poll", response_model=TrialPollResponse)
+@router.post("/settings/cloud/trial/poll", response_model=TrialPollResponse, dependencies=[Depends(person_token)])
 async def poll_cloud_trial(request: TrialPollRequest) -> TrialPollResponse:
     """
     One-click cloud trial, step 2: poll the token exchange. On completion the
@@ -500,6 +488,7 @@ async def poll_cloud_trial(request: TrialPollRequest) -> TrialPollResponse:
     service and cloud mode flips on — the same settings block the manual
     paste path uses, so both paths converge.
     """
+    _require_active_trial(request.device_code)
     try:
         result = await poll_trial_token(request.device_code)
     except TrialSignupError as exc:
@@ -515,6 +504,7 @@ async def poll_cloud_trial(request: TrialPollRequest) -> TrialPollResponse:
 
     if result.status != "complete":
         return TrialPollResponse(status=result.status)
+    _forget_trial()
 
     if not save_credentials(result.api_key):
         raise HTTPException(

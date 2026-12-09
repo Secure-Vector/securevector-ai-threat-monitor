@@ -12,6 +12,7 @@ import base64
 import json
 import logging
 import secrets
+import time
 from typing import Optional
 
 import anyio.to_thread
@@ -535,7 +536,10 @@ async def remove_worktree(task_id: str, body: WorktreeRemoveRequest, request: Re
 @router.post("/tasks/{task_id}/worktree/open", dependencies=[Depends(require_write)])
 async def open_worktree(task_id: str, request: Request, manager: TerminalManager = Depends(get_manager)):
     """Reveal the task's worktree folder in the platform file manager."""
+    from securevector.app.services import decisions
+
     _require_ui_token(request)
+    await decisions.refuse_governed_caller(request, manager)
     task =await manager.store.get_task(task_id)
     if task is None:
         raise HTTPException(status_code=404, detail="Unknown task")
@@ -803,15 +807,29 @@ async def rung_modes(manager: TerminalManager = Depends(get_manager)):
     out = []
     for row in await ResponseRungsRepository(manager.store.db).all_modes():
         out.append(await response_rungs.shadow_progress(manager.store.db, row["harness"], read_only=True))
-    return {"modes": out, **await response_rungs.window_counts(manager.store.db)}
+    # The credential rule's default is in force until every tool seen has a
+    # chosen mode, also on a fresh install with no tool seen yet.
+    in_force = not out or any(m.get("rule_default") for m in out)
+    return {"modes": out, **await response_rungs.window_counts(manager.store.db),
+            "cred_notice": await response_rungs.cred_notice(manager.store.db),
+            "rule_default": response_rungs.CRED_DEFAULT_NOTE if in_force else None}
+
+
+@router.post("/rungs/notice/dismiss", dependencies=[Depends(require_write)])
+async def dismiss_cred_notice(request: Request, manager: TerminalManager = Depends(get_manager)):
+    """Dismiss the one-time credential rule line; it stays dismissed."""
+    from securevector.app.services import decisions
+
+    _require_ui_token(request)
+    await decisions.refuse_governed_caller(request, manager)
+    await response_rungs.dismiss_cred_notice(manager.store.db)
+    return {"cred_notice": False}
 
 
 @router.get("/rungs/modes/{harness}", dependencies=[Depends(require_read)])
 async def rung_mode(harness: str, manager: TerminalManager = Depends(get_manager)):
     """One harness: mode, shadow progress and what shadow would have stepped up."""
-    from securevector.app.services.config_trust_scan import HARNESS_LABELS
-
-    if harness not in HARNESS_LABELS:
+    if harness not in response_rungs.MODE_HARNESSES:
         raise HTTPException(status_code=404, detail="Unknown harness")
     db = manager.store.db
     return {**await response_rungs.shadow_progress(db, harness, read_only=True),
@@ -882,20 +900,18 @@ async def task_rung_feedback(task_id: str, body: RungFeedback, request: Request,
 
 class RungModeChange(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    mode: Optional[str] = Field(default=None, pattern="^(shadow|active)$")
+    mode: Optional[str] = Field(default=None, pattern="^(off|shadow|active)$")
     end_shadow_early: Optional[bool] = None
 
 
 @router.post("/rungs/modes/{harness}", dependencies=[Depends(require_write)])
 async def set_rung_mode(harness: str, body: RungModeChange, request: Request,
                         manager: TerminalManager = Depends(get_manager)):
-    """Switch one harness between shadow and active, or end shadow early.
+    """Switch one harness between off, shadow and active, or end shadow early.
     Also needs the per-run UI token the approval routes use. Active is
     refused until the shadow period is complete or ended early."""
-    from securevector.app.services.config_trust_scan import HARNESS_LABELS
-
     await _require_person(request, manager)
-    if harness not in HARNESS_LABELS:
+    if harness not in response_rungs.MODE_HARNESSES:
         raise HTTPException(status_code=404, detail="Unknown harness")
     if (body.mode is None) == (not body.end_shadow_early):
         raise HTTPException(status_code=422, detail="Send either a mode or end_shadow_early")
@@ -920,10 +936,9 @@ async def set_stop_switch(harness: str, body: StopSwitchChange, request: Request
     Turning it on raises protection, so it needs the UI token only; turning
     it off needs the person's approval. A governed agent can do neither."""
     from securevector.app.services import confirmations, decisions, stop_switch
-    from securevector.app.services.config_trust_scan import HARNESS_LABELS
 
     # An unknown agent tool is refused before any approval prompt.
-    if harness not in HARNESS_LABELS:
+    if harness not in response_rungs.MODE_HARNESSES:
         raise HTTPException(status_code=404, detail="Unknown harness")
     if body.on:
         if not confirmations.is_replay(request):
@@ -968,6 +983,50 @@ def _b64(data: bytes) -> str:
     return base64.b64encode(data).decode("ascii")
 
 
+def _refusal_clock() -> float:
+    return time.monotonic()
+
+
+# task id -> when its last `attach_refused` row was written (one per minute).
+_REFUSAL_ROWS: "dict[str, float]" = {}
+_REFUSAL_WINDOW = 60.0
+
+
+async def _ws_from_governed_task(websocket: WebSocket, manager: TerminalManager, task_id: str) -> bool:
+    """The caller check for the live terminal connection (input, resize and
+    attach all travel on it): True when the peer is inside a governed agent
+    process tree, or cannot be confirmed while one runs (as the HTTP routes
+    refuse). At most one `attach_refused` row per task per minute; further
+    refusals in that window still refuse.
+    Where the lookup is off (Windows by default, or turned off) it accepts, as before.
+    Not stopped by this check: a helper outside the agent's tree (a new session via setsid, ssh to localhost, a container).
+    On Linux the desktop shell is refused when the app itself was started by an agent."""
+    from securevector.app.services import decisions
+
+    try:
+        await decisions.refuse_governed_caller(websocket, manager)
+        return False
+    except HTTPException as exc:
+        if exc.status_code == 403:
+            detail = "Caller inside an agent process tree"
+        elif exc.status_code == 503 and decisions.peer_check_enabled():
+            detail = "Caller could not be confirmed while an agent runs"
+        else:
+            return False
+    now = _refusal_clock()
+    last = _REFUSAL_ROWS.get(task_id)
+    if last is None or now - last >= _REFUSAL_WINDOW:
+        _REFUSAL_ROWS[task_id] = now
+        if len(_REFUSAL_ROWS) > 1024:
+            for k in [k for k, t in _REFUSAL_ROWS.items() if now - t >= _REFUSAL_WINDOW]:
+                _REFUSAL_ROWS.pop(k, None)
+        try:
+            await manager.store.add_event(task_id, kind="attach_refused", origin="process", detail=detail)
+        except Exception:  # noqa: BLE001 - the audit write never changes the refusal
+            logger.debug("attach refusal audit failed", exc_info=True)
+    return True
+
+
 @router.websocket("/tasks/{task_id}/ws")
 async def task_socket(websocket: WebSocket, task_id: str):
     await retry_terminals_init(websocket.app)
@@ -979,6 +1038,9 @@ async def task_socket(websocket: WebSocket, task_id: str):
     task = await manager.store.get_task(task_id)
     if task is None:
         await websocket.close(code=4004)
+        return
+    if await _ws_from_governed_task(websocket, manager, task_id):
+        await websocket.close(code=1008)
         return
     await websocket.accept()
     loop = asyncio.get_running_loop()

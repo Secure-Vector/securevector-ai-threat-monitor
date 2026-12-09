@@ -17,7 +17,8 @@ from datetime import datetime, timezone
 from typing import Optional
 
 import httpx
-from fastapi import APIRouter, HTTPException, Header, Query, Request
+from fastapi import APIRouter, HTTPException, Header, Query, Request, Depends
+from securevector.app.server.routes._person import person_confirmed
 
 from securevector.app.services import decisions
 from fastapi.responses import StreamingResponse
@@ -551,7 +552,7 @@ async def list_pricing(
         raise HTTPException(status_code=500, detail=str(e))
 
 
-@router.put("/costs/pricing/{provider}/{model_id}", response_model=ModelPricingResponse)
+@router.put("/costs/pricing/{provider}/{model_id}", response_model=ModelPricingResponse, dependencies=[Depends(person_confirmed)])
 async def update_model_pricing(
     provider: str,
     model_id: str,
@@ -690,7 +691,7 @@ async def export_costs_csv(
         raise HTTPException(status_code=500, detail=str(e))
 
 
-@router.post("/costs/pricing/sync", response_model=SyncResponse)
+@router.post("/costs/pricing/sync", response_model=SyncResponse, dependencies=[Depends(person_confirmed)])
 async def sync_pricing_from_source(force_local: bool = False) -> SyncResponse:
     """
     On-demand price sync.

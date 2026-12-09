@@ -529,7 +529,7 @@ def test_guard_install_routes_refuse_a_governed_task(monkeypatch):
     from securevector.app.server.routes import _plugin_guard
 
     port = 8741
-    ok = {"host": f"127.0.0.1:{port}", "origin": f"http://127.0.0.1:{port}"}
+    ok = {"host": f"127.0.0.1:{port}", "origin": f"http://127.0.0.1:{port}", "x-sv-ui-token": TOKEN}
     req = SimpleNamespace(headers=ok, client=None, url=SimpleNamespace(port=port),
                           app=SimpleNamespace(state=SimpleNamespace(port=port, terminal_manager=None)))
     asyncio.run(_plugin_guard.require_local_origin(req))

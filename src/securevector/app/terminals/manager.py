@@ -372,12 +372,12 @@ class TerminalManager:
         handle, self._heartbeat = self._heartbeat, None
         if handle is None or handle.done():
             return
-        handle.cancel()
-        try:
-            await handle
-        except asyncio.CancelledError:
-            # the task was cancelled during shutdown; nothing left to do
-            pass
+        # Cancelled again until it has ended: before Python 3.12 a cancel
+        # that arrives while a timed wait is finishing can be lost, and one
+        # cancel followed by a plain wait would then never return.
+        while not handle.done():
+            handle.cancel()
+            await asyncio.wait({handle}, timeout=0.25)
 
     async def _heartbeat_loop(self, period: float) -> None:
         """Re-announce every task this process is running, once per period.
@@ -1273,6 +1273,18 @@ class TerminalManager:
 
         future.add_done_callback(_log_if_failed)
 
+    async def _forget_agent_caller(self, task_id: str) -> None:
+        """The task's session is no longer an agent the caller check counts
+        (services/agent_callers.py)."""
+        try:
+            from securevector.app.services import agent_callers
+
+            row = await self.store.get_task(task_id)
+            if row and row.get("session_id"):
+                agent_callers.forget(row.get("session_id"))
+        except Exception:  # noqa: BLE001 - an exit is never held up by this
+            logger.debug("agent caller forget skipped for task %s", task_id, exc_info=True)
+
     async def _on_exit(self, task_id: str, code: Optional[int]) -> None:
         self._running.discard(task_id)
         self._wt_claims.pop(task_id, None)
@@ -1342,6 +1354,7 @@ class TerminalManager:
             delegation.forget_task(task_id)
         except Exception:
             logger.debug("delegation cleanup failed for %s", task_id, exc_info=True)
+        await self._forget_agent_caller(task_id)
         # Bound how many finished sessions the host keeps alive: each one
         # holds a ring buffer up to the host's ring capacity, so an
         # unbounded backlog of finished tasks is a slow memory leak. The
@@ -1968,9 +1981,9 @@ class TerminalManager:
         current = await self.store.get_task(task_id)
         if current is None or self._worktree_gone(current) or await self._worktree_busy(current):
             return current
-        await self.store.set_worktree_state(
-            task_id, current.get("worktree_state") or worktrees.KEPT, dirty=found["dirty"], commits=found["commits"]
-        )
+        # Counts only: the exit check may mark the worktree kept between the
+        # read above and this write, and the state read there would undo it.
+        await self.store.set_worktree_counts(task_id, dirty=found["dirty"], commits=found["commits"])
         return await self.store.get_task(task_id)
 
     async def worktree_removal_check(self, task_id: str, *, confirm: bool,

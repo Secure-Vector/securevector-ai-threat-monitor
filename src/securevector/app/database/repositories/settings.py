@@ -82,6 +82,8 @@ class AppSettings:
     run_max_tokens: Optional[int] = None
     run_limit_action: str = "warn"
     run_loop_breaker: bool = False
+    # Default protection: action rules on agent tool calls (stop and hold).
+    action_protection_enabled: bool = True
 
     def to_dict(self) -> dict:
         """Convert to dictionary."""
@@ -115,6 +117,7 @@ class AppSettings:
             "run_max_tokens": self.run_max_tokens,
             "run_limit_action": self.run_limit_action,
             "run_loop_breaker": self.run_loop_breaker,
+            "action_protection_enabled": self.action_protection_enabled,
         }
 
 
@@ -226,6 +229,7 @@ class SettingsRepository:
             run_max_tokens=row_dict.get("run_max_tokens"),
             run_limit_action=row_dict.get("run_limit_action") or "warn",
             run_loop_breaker=bool(row_dict.get("run_loop_breaker", False)),
+            action_protection_enabled=bool(row_dict.get("action_protection_enabled", True)),
             **self._resolve_residency(row_dict),
         )
 
@@ -286,6 +290,7 @@ class SettingsRepository:
             "run_max_tokens",
             "run_limit_action",
             "run_loop_breaker",
+            "action_protection_enabled",
         }
 
         updates = {}

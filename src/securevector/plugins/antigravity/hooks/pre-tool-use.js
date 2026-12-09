@@ -390,7 +390,48 @@ function stepUpFromMarker(toolName, toolInput, marker, matchedRow) {
  * @param {string} toolName  Value of `toolCall.name`.
  * @param {string} baseUrl   Local app base URL.
  */
-async function decide(toolName, baseUrl, sessionId = null, toolInput = null) {
+/**
+ * Tools the app's action rules judge: the shell (run_command) and
+ * Antigravity's file tools, decided on the command or the path. Names and
+ * argument keys (AbsolutePath, TargetFile, CommandLine, Cwd) are the ones
+ * the agy CLI declares. Antigravity has no delete tool; deletes go through
+ * run_command.
+ */
+const ACTION_CHECKED = new Set([
+  'run_command', 'view_file', 'write_to_file', 'replace_file_content', 'multi_replace_file_content',
+  'create_file', 'edit_file',
+]);
+
+function needsEvaluate(toolName) {
+  return isNetworkCapable(toolName) || ACTION_CHECKED.has(String(toolName || '').toLowerCase());
+}
+
+// Past this size a file call is sent as its path only, so a large write adds
+// no upload to the decision.
+const EVALUATE_INPUT_MAX_CHARS = 64 * 1024;
+const PATH_KEYS = ['AbsolutePath', 'TargetFile', 'file_path', 'path'];
+
+function evaluateInput(toolName, toolInput) {
+  if (toolInput === undefined || toolInput === null) return { input: {}, trimmed: false };
+  if (typeof toolInput !== 'object' || String(toolName || '').toLowerCase() === 'run_command') {
+    return { input: toolInput, trimmed: false };
+  }
+  let size = 0;
+  try { size = JSON.stringify(toolInput).length; } catch { size = Infinity; }
+  if (size <= EVALUATE_INPUT_MAX_CHARS) return { input: toolInput, trimmed: false };
+  const out = {};
+  for (const k of PATH_KEYS) if (typeof toolInput[k] === 'string') out[k] = toolInput[k];
+  return { input: out, trimmed: true };
+}
+
+/** The working folder: the first of the session's `workspacePaths`. */
+function readCwd(event) {
+  const ws = event && Array.isArray(event.workspacePaths) ? event.workspacePaths : [];
+  const first = ws.find((p) => typeof p === 'string' && p);
+  return first || (event && typeof event.cwd === 'string' && event.cwd) || null;
+}
+
+async function decide(toolName, baseUrl, sessionId = null, toolInput = null, cwd = null) {
   const candidates = normalize(toolName);
   // Tool-permission rules key off the tool NAME. Egress rules key off the
   // DESTINATION, so a tool with no name-based rule can still be denied for
@@ -425,7 +466,7 @@ async function decide(toolName, baseUrl, sessionId = null, toolInput = null) {
       };
     }
   }
-  return decideEgress(toolName, toolInput, baseUrl, sessionId);
+  return decideEgress(toolName, toolInput, baseUrl, sessionId, cwd);
 }
 
 
@@ -441,21 +482,29 @@ async function decide(toolName, baseUrl, sessionId = null, toolInput = null) {
  * wedging every agent on the machine because the local app stopped is the
  * wrong failure mode.
  */
-async function decideEgress(toolName, toolInput, baseUrl, sessionId) {
-  if (!isNetworkCapable(toolName)) return ALLOW;
+async function decideEgress(toolName, toolInput, baseUrl, sessionId, cwd = null) {
+  if (!needsEvaluate(toolName)) return ALLOW;
   try {
-    const result = await evaluateEgress(baseUrl, {
+    const sent = evaluateInput(toolName, toolInput);
+    const body = {
       tool_name: toolName,
-      tool_input: toolInput === undefined || toolInput === null ? {} : toolInput,
+      tool_input: sent.input,
       runtime_kind: RUNTIME_KIND,
       session_id: sessionId,
-    });
+    };
+    if (sent.trimmed) body.input_trimmed = true;
+    if (typeof cwd === 'string' && cwd) body.cwd = cwd;
+    const result = await evaluateEgress(baseUrl, body);
     if (!result || result.action !== 'block') return ALLOW;
     const top = Array.isArray(result.verdicts)
       ? result.verdicts.find((v) => v && v.action === 'block')
       : null;
     let reason = (top && top.reason) || result.reason || 'Blocked by egress policy';
-    if (top && top.remediation) reason += ` ${top.remediation}`;
+    if ((result.decision === 'stop' || result.decision === 'hold') && typeof result.title === 'string') {
+      // An action rule: the title and reason, then how to allow it.
+      const how = typeof result.how_to_allow === 'string' ? result.how_to_allow : (top && top.remediation) || '';
+      reason = `${result.title}: ${(top && top.reason) || ''}`.trim() + (how ? `\n${how}` : '');
+    } else if (top && top.remediation) reason += ` ${top.remediation}`;
     return {
       decision: 'deny',
       reason,
@@ -521,9 +570,10 @@ async function main() {
   const { name: toolName, args: toolInput } = readToolCall(event);
   const baseUrl = resolveBaseUrl();
   const sessionId = readSessionId(event);
+  const cwd = readCwd(event);
   let decision = ALLOW;
   try {
-    decision = await decide(toolName, baseUrl, sessionId, toolInput);
+    decision = await decide(toolName, baseUrl, sessionId, toolInput, cwd);
   } catch {
     decision = ALLOW;
   }
@@ -580,7 +630,10 @@ module.exports = {
   buildAuditBody,
   readToolCall,
   readSessionId,
+  readCwd,
   isNetworkCapable,
+  needsEvaluate,
+  evaluateInput,
   EFFECT_TO_DECISION,
   ARGS_PREVIEW_LIMIT,
   RUNTIME_KIND,

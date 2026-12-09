@@ -134,7 +134,7 @@ const SettingsPage = {
             summary.appendChild(advTitle);
             const advDesc = document.createElement('p');
             advDesc.className = 'section-description';
-            advDesc.textContent = 'AI analysis and tool permissions.';
+            advDesc.textContent = 'AI analysis, tool permissions and risky actions.';
             summary.appendChild(advDesc);
             adv.appendChild(summary);
 
@@ -164,6 +164,10 @@ const SettingsPage = {
             });
             toolRow.appendChild(toolBtn);
             toolBody.appendChild(toolRow);
+
+            // Default action rules: key reads, startup file writes, deletes.
+            const actionBody = this._subBlock(advCardBody, 'Risky actions', 'Stop or hold risky file and shell calls.');
+            this.renderActionProtectionToggle(actionBody);
 
             adv.appendChild(advCard);
             advSection.appendChild(adv);
@@ -227,6 +231,38 @@ const SettingsPage = {
         block.appendChild(body);
         parent.appendChild(block);
         return body;
+    },
+
+    renderActionProtectionToggle(container) {
+        const row = document.createElement('div');
+        row.style.cssText = 'display: flex; align-items: center; justify-content: space-between; gap: 16px;';
+        const note = document.createElement('span');
+        note.style.cssText = 'font-size: 12px; color: var(--text-secondary);';
+        note.textContent = 'Matters most for agents running unattended or with auto-approve.';
+        row.appendChild(note);
+        const toggle = document.createElement('label');
+        toggle.className = 'toggle';
+        const checkbox = document.createElement('input');
+        checkbox.type = 'checkbox';
+        checkbox.checked = this.generalSettings.action_protection_enabled !== false;
+        checkbox.setAttribute('aria-label', 'Risky action checks');
+        checkbox.addEventListener('change', async (e) => {
+            const enabled = e.target.checked;
+            try {
+                await API.updateSettings({ action_protection_enabled: enabled });
+                this.generalSettings.action_protection_enabled = enabled;
+                if (window.Toast) Toast.success(enabled ? 'Risky action checks on' : 'Risky action checks off');
+            } catch (error) {
+                checkbox.checked = !enabled;
+                if (window.Toast) Toast.error('Could not change risky action checks');
+            }
+        });
+        toggle.appendChild(checkbox);
+        const slider = document.createElement('span');
+        slider.className = 'toggle-slider';
+        toggle.appendChild(slider);
+        row.appendChild(toggle);
+        container.appendChild(row);
     },
 
     renderGuardianSettings(container) {

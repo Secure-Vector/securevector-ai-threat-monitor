@@ -761,6 +761,9 @@ async def get_synced_overrides(runtime: Optional[str] = None,
     was cosmetic for agent runtimes since hooks only consulted the
     synced table.
     """
+    from securevector.app.services import agent_callers
+
+    await agent_callers.observe_first(http_request, runtime, session_id, agent_callers.FIRST_WAIT_S)
     try:
         from securevector.app.database.repositories.synced_rules import (
             SyncedRulesRepository,
@@ -1296,7 +1299,7 @@ class AuditLogRequest(BaseModel):
 
 
 @router.post("/tool-permissions/call-audit")
-async def record_call_audit(request: AuditLogRequest):
+async def record_call_audit(request: AuditLogRequest, http_request: Request = None):
     """Record a tool call decision (block/allow/log_only) in the audit log.
 
     Called by the proxy after every tool permission evaluation. Volume
@@ -1313,6 +1316,13 @@ async def record_call_audit(request: AuditLogRequest):
     persists too. Threat detections go through `/api/analyze` → the
     `threat_intel_records` table, not this audit log.
     """
+    from securevector.app.services import agent_callers
+
+    if request.function_name == "__session_end__" and request.session_id:
+        agent_callers.forget(request.session_id)
+    else:
+        await agent_callers.observe_first(http_request, request.runtime_kind, request.session_id,
+                                          agent_callers.FIRST_WAIT_S)
     # Record every row. The earlier default-allow noise filter dropped
     # rows where action=allow and reason was None — which silenced
     # Claude Code's routine Read/Glob/Bash calls and left the Tool
@@ -1344,10 +1354,14 @@ async def record_call_audit(request: AuditLogRequest):
                 db, request.function_name or request.tool_id, request.session_id, request.action,
                 request.args_preview,
             )
+            from securevector.app.server.routes.egress import _session_binding
             from securevector.app.services import call_rules
+            # Rule state for a session bound to an app task changes only
+            # from a row that carries that task's hook token.
+            _sid, verified = await _session_binding(http_request, request.session_id)
             await call_rules.note_call(
                 db, request.function_name or request.tool_id, request.session_id, request.action,
-                request.args_preview, request.runtime_kind,
+                request.args_preview, request.runtime_kind, verified=verified,
             )
         return {"ok": True}
 

@@ -79,8 +79,11 @@ class ResponseRungsRepository:
 
     async def mode_row(self, harness: str, now: str, sig: str) -> dict:
         """The harness row, created in shadow on first sight. A change of
-        drift weights or bands restarts shadow: mode back to shadow, clock
-        and early end cleared."""
+        drift weights or bands restarts the test-mode clock (and clears an
+        early end) but keeps the chosen mode: a stored On or Off is never
+        changed silently. A row whose signature changed while On is marked
+        with ``config_changed_at`` for the page, and the returned row
+        carries ``_sig_changed`` so the caller can record it."""
         await self.db.execute(
             "INSERT OR IGNORE INTO rung_modes (harness, mode, shadow_started_at, config_sig) "
             "VALUES (?, 'shadow', ?, ?)",
@@ -89,11 +92,13 @@ class ResponseRungsRepository:
         row = dict(await self.db.fetch_one("SELECT * FROM rung_modes WHERE harness = ?", (harness,)))
         if row.get("config_sig") != sig:
             await self.db.execute(
-                "UPDATE rung_modes SET mode = 'shadow', shadow_started_at = ?, early_ended = 0, "
-                "activated_at = NULL, config_sig = ? WHERE harness = ?",
-                (now, sig, harness),
+                "UPDATE rung_modes SET shadow_started_at = ?, early_ended = 0, config_sig = ?, "
+                "config_changed_at = CASE WHEN mode = 'active' THEN ? ELSE config_changed_at END "
+                "WHERE harness = ?",
+                (now, sig, now, harness),
             )
             row = dict(await self.db.fetch_one("SELECT * FROM rung_modes WHERE harness = ?", (harness,)))
+            row["_sig_changed"] = True
         return row
 
     async def mode_peek(self, harness: str) -> Optional[dict]:
@@ -103,8 +108,9 @@ class ResponseRungsRepository:
 
     async def set_mode(self, harness: str, mode: str, now: str) -> None:
         await self.db.execute(
-            "UPDATE rung_modes SET mode = ?, activated_at = ? WHERE harness = ?",
-            (mode, now if mode == "active" else None, harness),
+            "UPDATE rung_modes SET mode = ?, activated_at = ?, config_changed_at = NULL, chosen_at = ? "
+            "WHERE harness = ?",
+            (mode, now if mode == "active" else None, now, harness),
         )
 
     async def set_early_end(self, harness: str, on: bool, now: str) -> None:
@@ -114,16 +120,18 @@ class ResponseRungsRepository:
         )
         await self.db.execute("UPDATE rung_modes SET early_ended = ? WHERE harness = ?", (int(on), harness))
 
-    async def shadow_counts(self, harness: str, started: str) -> tuple:
+    async def shadow_counts(self, harness: str, started: str, bad_since: Optional[str] = None) -> tuple:
         """(ended sessions evaluated in shadow, unintended step-ups) since
-        the shadow clock started. Unintended: a session that reached rung 3
-        and was marked "Not needed" or "Looks normal"."""
+        the shadow clock started; unintended ones only from `bad_since`
+        when it is later. Unintended: a session that reached rung 3 and was
+        marked "Not needed" or "Looks normal"."""
+        bad_from = max(started, bad_since) if bad_since else started
         row = await self.db.fetch_one(
             "SELECT COUNT(*) AS n, COALESCE(SUM(CASE WHEN r.peak_rung >= 3 AND (r.feedback = 'not_needed' "
-            "OR d.feedback = 'normal') THEN 1 ELSE 0 END), 0) AS bad "
+            "OR d.feedback = 'normal') AND r.counted_at >= ? THEN 1 ELSE 0 END), 0) AS bad "
             "FROM session_rungs r LEFT JOIN session_drift d ON d.session_id = r.session_id "
             "WHERE r.harness = ? AND r.mode = 'shadow' AND r.counted_at IS NOT NULL AND r.counted_at >= ?",
-            (harness, started),
+            (bad_from, harness, started),
         )
         return (int(row["n"] or 0), int(row["bad"] or 0)) if row else (0, 0)
 
@@ -135,20 +143,53 @@ class ResponseRungsRepository:
         )
         return [dict(r) for r in rows]
 
-    async def record_hold(self, session_id: str, harness: str, mode: str, rule: str, ts: Optional[str] = None) -> None:
-        """One automatic hold event: the mode at event time and the rule."""
+    async def record_hold(self, session_id: str, harness: str, mode: str, rule: str, ts: Optional[str] = None,
+                          outcome: Optional[str] = None, origin: Optional[str] = None) -> None:
+        """One automatic hold event: the mode at event time and the rule.
+        `outcome` marks a record that is not a hold (never counted)."""
         from datetime import datetime, timezone
 
         await self.db.execute(
-            "INSERT INTO response_holds (ts, session_id, harness, mode, rule) VALUES (?, ?, ?, ?, ?)",
-            (ts or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S"), session_id, harness, mode, rule),
+            "INSERT INTO response_holds (ts, session_id, harness, mode, rule, outcome, origin) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (ts or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S"), session_id, harness, mode, rule,
+             outcome, origin),
         )
+
+    async def test_event_counts(self, harness: str, started: str) -> dict:
+        """Test-mode hold events since `started`, split into app-launched
+        and terminal sessions. Read only."""
+        rows = await self.db.fetch_all(
+            "SELECT COALESCE(origin,'') AS o, COUNT(*) AS n FROM response_holds WHERE harness = ? "
+            "AND mode = 'shadow' AND ts >= ? AND rule != 'stop' AND outcome IS NULL GROUP BY o",
+            (harness, started),
+        )
+        out = {"app": 0, "terminal": 0}
+        for r in rows or []:
+            out["terminal" if r["o"] == "terminal" else "app"] += int(r["n"] or 0)
+        return out
+
+    async def mark_hold_outcome(self, session_id: str, since_ts: str, outcome: str, rules=None) -> bool:
+        """Mark this session's latest hold since `since_ts` (for one of
+        `rules` when given) with an outcome. True when a row changed."""
+        sql = "SELECT id FROM response_holds WHERE session_id = ? AND ts >= ? AND outcome IS NULL"
+        args: tuple = (session_id, since_ts)
+        ids = [r for r in rules or () if r]
+        if ids:
+            sql += f" AND rule IN ({','.join('?' for _ in ids)})"
+            args += tuple(ids)
+        row = await self.db.fetch_one(sql + " ORDER BY id DESC LIMIT 1", args)
+        if not row:
+            return False
+        await self.db.execute("UPDATE response_holds SET outcome = ? WHERE id = ?", (outcome, row["id"]))
+        return True
 
     async def holds_since(self, since_ts: str) -> dict:
         """Hold events since a timestamp, counted per mode. Read only. A
         session stop (rule `stop`) is not a held call and is left out."""
         rows = await self.db.fetch_all(
-            "SELECT mode, COUNT(*) AS n FROM response_holds WHERE ts >= ? AND rule != 'stop' GROUP BY mode",
+            "SELECT mode, COUNT(*) AS n FROM response_holds WHERE ts >= ? AND rule != 'stop' "
+            "AND outcome IS NULL GROUP BY mode",
             (since_ts,),
         )
         return {r["mode"]: int(r["n"] or 0) for r in rows}

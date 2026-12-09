@@ -689,3 +689,18 @@ test('buttons added for delegation and rungs carry names', () => {
   assert.match(rung, /aria-label="Turn on automatic actions for \$\{hl\}"/);
   assert.match(src, /data-remove-id="\$\{this\._esc\(t\.id\)\}"[^>]*>\$\{this\._esc\(verb\)\}/);
 });
+
+test('the hand-off flag "rungs" opens the panel at the mode control', () => {
+  const seen = [];
+  const ctx = {
+    window: { location: { search: '', hash: '' } }, sessionStorage: { getItem: () => 'rungs', removeItem() {}, setItem() {} },
+    document: {}, API: {}, URLSearchParams, WebSocket: { OPEN: 1, CLOSED: 3 },
+    setTimeout: (f) => { f(); return 0; }, clearTimeout: () => {}, console,
+  };
+  vm.runInNewContext(read('js/pages/terminals-layout.js'), ctx);
+  vm.runInNewContext(read('js/pages/terminals.js'), ctx);
+  const P = ctx.window.TerminalsPage;
+  P.openSettings = (focus) => { seen.push(focus); };
+  P._maybeOpenSettings();
+  assert.deepStrictEqual(seen, ['rungs']);
+});

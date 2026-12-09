@@ -15,7 +15,7 @@ Every tool call is recorded to a SHA-256-linked, tamper-evident audit log (re-ve
 </td>
 <td valign="top">
 
-Scans every prompt, response, and natural-language tool input for prompt injection (direct + indirect), jailbreaks, PII leaks, credential exfiltration, and tool-result injection. 108 rules covering the OWASP LLM Top 10, MITRE ATT&CK-mapped patterns and agent-attack chains. Monitor by default; opt-in block mode for hard-stop. Details in [DETECTION.md](DETECTION.md).
+Scans every prompt, response, and natural-language tool input for prompt injection (direct + indirect), jailbreaks, PII leaks, credential exfiltration, and tool-result injection. 108 rules covering the OWASP LLM Top 10, MITRE ATT&CK-mapped patterns and agent-attack chains. Monitor by default; opt-in Block Mode for hard-stop. Details in [DETECTION.md](DETECTION.md).
 
 </td>
 </tr>
@@ -78,6 +78,28 @@ Runs entirely on your machine. No accounts required. No data leaves your infrast
 </td>
 </tr>
 </table>
+
+## What each integration enforces
+
+What each connector can stop before it happens, and what it only records. "Blocks" needs a rule that applies; "Asks first" uses the agent's own permission prompt.
+
+| Integration | Prompts scanned | Shell calls decided | File tools decided | Network decided | Holds with approval in the app | Approval from a normal terminal session | Status line | Tool output scanned |
+|---|---|---|---|---|---|---|---|---|
+| Claude Code | Logs only | Blocks or asks first | Blocks or asks first | Blocks or asks first | Yes | Yes | Yes | Logs only |
+| Codex | Logs only | Blocks | Blocks (patches only, no read tool) | Blocks | Yes | Yes | No | Logs only |
+| Cursor | Logs only | Blocks or asks first | Blocks or asks first | Blocks or asks first | Yes | Yes | No | Logs only |
+| Copilot CLI | Logs only | Blocks or asks first | Blocks or asks first | Blocks or asks first | Yes | Yes | No | Logs only |
+| Antigravity | No | Blocks or asks first | Blocks or asks first | Blocks or asks first | Yes | Yes | No | Logs only |
+| OpenCode | Logs only | Blocks | Blocks | Blocks | Yes | Yes | No | Logs only |
+| OpenClaw | Logs only | Blocks on versions with the pre-tool hook (2026.2.1 or later) | Blocks on versions with the pre-tool hook | Blocks on versions with the pre-tool hook | Yes (blocks, approve in the app, retry) | Yes | No | Logs only |
+| Hermes | No | No | No | No | No | No | No | No |
+| LLM proxy | Blocks (with blocking on) | By tool name only | By tool name only | By tool name only | No | No | No | No |
+
+- Tool output scans check MCP tools, web fetch and search, and file reads. Shell output is checked only when it holds a credential shape. OpenClaw checks tool output for leaked data only.
+- The LLM proxy reads tool calls in the model's answer and removes blocked ones by tool name. It does not look at commands, paths or hosts.
+- An integration that sends no session id gets a plain block instead of an approval request.
+- When the app is not reachable, calls run unchecked.
+- Once an agent has read a secret, it can retype it into a commit, pull request, message or a request to a site it already uses. These rules catch the common ways a secret is sent straight after it is read and are not a guarantee.
 
 ## Performance
 

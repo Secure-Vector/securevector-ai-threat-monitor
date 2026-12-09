@@ -113,7 +113,9 @@ class TestRegisterPluginInConfig:
         config = json.loads(config_path.read_text())
         assert config["plugins"]["entries"][PLUGIN_NAME] == {"enabled": True}
         # The install record carries the bundled OpenClaw plugin version.
-        assert config["plugins"]["installs"][PLUGIN_NAME]["version"] == "1.3.0"
+        from securevector.app.server.routes import hooks as mod
+        manifest = json.loads((mod.BUNDLED_PLUGIN_DIR / "openclaw.plugin.json").read_text(encoding="utf-8"))
+        assert config["plugins"]["installs"][PLUGIN_NAME]["version"] == manifest["version"]
         assert config["plugins"]["installs"][PLUGIN_NAME]["sourcePath"] == "/new/path"
 
     def test_creates_backup(self, openclaw_dir):
@@ -206,6 +208,12 @@ class TestCleanupStaleConfigEntry:
 
 class TestConversationAccessGrant:
     """OpenClaw 2026.10 hook grant: plugins.entries.<id>.hooks.allowConversationAccess."""
+
+    @pytest.fixture(autouse=True)
+    def _openclaw_knows_the_key(self):
+        # These cases are about a build whose schema has the key.
+        with patch("securevector.app.server.routes.hooks._conversation_access_supported", return_value=True):
+            yield
 
     def _grant(self):
         from securevector.app.server.routes.hooks import _ensure_conversation_access
@@ -425,6 +433,102 @@ class TestConversationAccessGrant:
 
         assert result["status"] == "already_installed"
         assert (staging / "index.ts").stat().st_mtime_ns == before
+
+
+class TestConversationAccessOnOlderOpenClaw:
+    """OpenClaw 2026.4.11 validates plugins.entries.<id>.hooks strictly and
+    knows only allowPromptInjection; an unknown key makes the gateway refuse
+    to start. The grant is written only when the installed schema has it."""
+
+    @staticmethod
+    def _fake_openclaw(tmp_path, schema_text):
+        pkg = tmp_path / "lib" / "node_modules" / "openclaw"
+        (pkg / "dist").mkdir(parents=True)
+        (pkg / "package.json").write_text(json.dumps({"name": "openclaw", "version": "2026.4.11"}))
+        (pkg / "openclaw.mjs").write_text("// entry\n")
+        (pkg / "dist" / "zod-schema-abc123.js").write_text(schema_text)
+        return pkg / "openclaw.mjs"
+
+    def test_supported_when_the_installed_schema_has_the_key(self, tmp_path):
+        from securevector.app.server.routes import hooks as mod
+
+        binary = self._fake_openclaw(
+            tmp_path, "hooks: z.object({ allowPromptInjection: z.boolean().optional(), "
+                      "allowConversationAccess: z.boolean().optional() }).strict()")
+        with patch.object(mod, "_find_openclaw_binary", return_value=str(binary)):
+            assert mod._conversation_access_supported() is True
+
+    def test_not_supported_on_a_schema_without_the_key(self, tmp_path):
+        from securevector.app.server.routes import hooks as mod
+
+        binary = self._fake_openclaw(
+            tmp_path, "hooks: z.object({ allowPromptInjection: z.boolean().optional() }).strict()")
+        with patch.object(mod, "_find_openclaw_binary", return_value=str(binary)):
+            assert mod._conversation_access_supported() is False
+
+    def test_key_named_outside_the_plugin_hooks_schema_does_not_count(self, tmp_path):
+        from securevector.app.server.routes import hooks as mod
+
+        binary = self._fake_openclaw(
+            tmp_path, "const msg = 'allowConversationAccess';\n"
+                      "hooks: z.object({ allowPromptInjection: z.boolean().optional() }).strict()")
+        with patch.object(mod, "_find_openclaw_binary", return_value=str(binary)):
+            assert mod._conversation_access_supported() is False
+
+    def test_unknown_when_the_schema_file_is_missing(self, tmp_path):
+        from securevector.app.server.routes import hooks as mod
+
+        binary = self._fake_openclaw(tmp_path, "")
+        schema = next((binary.parent / "dist").glob("zod-schema-*.js"))
+        schema.rename(schema.with_name("other-abc.js"))
+        (binary.parent / "dist" / "other-abc.js").write_text(
+            "hooks: z.object({ allowConversationAccess: z.boolean() })")
+        with patch.object(mod, "_find_openclaw_binary", return_value=str(binary)):
+            assert mod._conversation_access_supported() is None
+
+    def test_unknown_when_openclaw_cannot_be_found(self, tmp_path):
+        from securevector.app.server.routes import hooks as mod
+
+        with patch.object(mod, "_find_openclaw_binary", return_value=str(tmp_path / "nope" / "openclaw")):
+            assert mod._conversation_access_supported() is None
+
+    @pytest.mark.parametrize("supported", [False, None])
+    def test_key_not_written_unless_supported(self, openclaw_dir, supported):
+        from securevector.app.server.routes import hooks as mod
+
+        config_path = openclaw_dir / "openclaw.json"
+        original = json.dumps({"plugins": {"entries": {PLUGIN_NAME: {"enabled": True}}}})
+        config_path.write_text(original)
+        with patch.object(mod, "_conversation_access_supported", return_value=supported):
+            assert mod._ensure_conversation_access() is False
+        assert config_path.read_text() == original
+        assert not config_path.with_suffix(".json.bak").exists()
+
+    def test_key_we_wrote_is_removed_on_a_build_that_rejects_it(self, openclaw_dir):
+        from securevector.app.server.routes import hooks as mod
+
+        config_path = openclaw_dir / "openclaw.json"
+        config_path.write_text(json.dumps({"plugins": {"entries": {
+            PLUGIN_NAME: {"enabled": True, "hooks": {"allowConversationAccess": True, "allowPromptInjection": False}},
+            "openai": {"enabled": True, "hooks": {"allowPromptInjection": True}},
+        }}}))
+        with patch.object(mod, "_conversation_access_supported", return_value=False):
+            assert mod._ensure_conversation_access() is True
+        entries = json.loads(config_path.read_text())["plugins"]["entries"]
+        assert entries[PLUGIN_NAME] == {"enabled": True, "hooks": {"allowPromptInjection": False}}
+        assert entries["openai"] == {"enabled": True, "hooks": {"allowPromptInjection": True}}
+        assert config_path.with_suffix(".json.bak").exists()
+
+    def test_empty_hooks_block_is_dropped_after_removal(self, openclaw_dir):
+        from securevector.app.server.routes import hooks as mod
+
+        config_path = openclaw_dir / "openclaw.json"
+        config_path.write_text(json.dumps({"plugins": {"entries": {
+            PLUGIN_NAME: {"enabled": True, "hooks": {"allowConversationAccess": True}}}}}))
+        with patch.object(mod, "_conversation_access_supported", return_value=False):
+            mod._ensure_conversation_access()
+        entry = json.loads(config_path.read_text())["plugins"]["entries"][PLUGIN_NAME]
+        assert entry == {"enabled": True}
 
 
 class TestEmbeddedPluginCopies:

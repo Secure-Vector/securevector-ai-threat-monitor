@@ -183,6 +183,30 @@ async def test_heartbeat_loop_beats_for_running_tasks_and_stops(tmp_path, sent):
 
 
 @pytest.mark.asyncio
+async def test_stop_heartbeat_returns_when_one_cancel_is_lost(tmp_path, sent):
+    """Before Python 3.12 a cancel that arrives while a timed wait is
+    finishing can be lost. The loop then keeps running, and a stop that
+    cancelled once and waited would wait for ever."""
+    m, ws = await _manager(tmp_path)
+    await m.stop_heartbeat()
+
+    async def loses_the_first_cancel():
+        try:
+            await asyncio.sleep(30)
+        except asyncio.CancelledError:
+            pass
+        await asyncio.sleep(30)
+
+    handle = m._heartbeat = asyncio.ensure_future(loses_the_first_cancel())
+    await asyncio.sleep(0)
+    started = asyncio.get_running_loop().time()
+    await asyncio.wait_for(m.stop_heartbeat(), 10.0)
+    # By itself, not because the wait above gave up and cancelled again.
+    assert asyncio.get_running_loop().time() - started < 5.0
+    assert handle.done() and m._heartbeat is None
+
+
+@pytest.mark.asyncio
 async def test_heartbeat_skips_finished_tasks(tmp_path, sent):
     m, ws = await _manager(tmp_path)
     await m.stop_heartbeat()

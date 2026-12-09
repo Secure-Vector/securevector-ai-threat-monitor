@@ -183,8 +183,9 @@ class CostRecorder:
                 input_cached_tokens = int(metadata.get("cachedContentTokenCount", 0))
                 return model_id, input_tokens, output_tokens, input_cached_tokens, 0
 
-            # Ollama format
-            if provider == "ollama":
+            # Ollama native format (/api/chat, /api/generate). Its
+            # OpenAI-compatible /v1 responses fall through to the format below.
+            if provider == "ollama" and ("prompt_eval_count" in data or "eval_count" in data):
                 model_id = data.get("model", "")
                 input_tokens = int(data.get("prompt_eval_count", 0))
                 output_tokens = int(data.get("eval_count", 0))

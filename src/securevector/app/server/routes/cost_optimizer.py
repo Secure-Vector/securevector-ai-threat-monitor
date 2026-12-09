@@ -11,7 +11,8 @@ from __future__ import annotations
 import logging
 from typing import Optional
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Depends
+from securevector.app.server.routes._person import person_token
 from pydantic import BaseModel, Field
 
 from securevector.app.database.connection import get_database
@@ -133,14 +134,14 @@ async def optimizer_fix_copied(req: OptimizerFixCopied):
     )
 
 
-@router.delete("/cost-optimizer/report")
+@router.delete("/cost-optimizer/report", dependencies=[Depends(person_token)])
 async def delete_optimizer_report():
     if not get_cost_optimizer_service().delete_report():
         raise HTTPException(status_code=500, detail="could not delete report")
     return {"deleted": True}
 
 
-@router.put("/cost-optimizer/prefs")
+@router.put("/cost-optimizer/prefs", dependencies=[Depends(person_token)])
 async def update_optimizer_prefs(req: OptimizerPrefsUpdate):
     svc = get_cost_optimizer_service()
     updates = {k: v for k, v in req.model_dump().items() if v is not None}

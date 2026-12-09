@@ -115,6 +115,59 @@ def _is_file_read_output(metadata: dict, text: str, direction: str) -> bool:
     return code_lines >= 2 and code_lines * 5 >= len(lines)
 
 
+# Harness delivery frames that wrap text one agent wrote for another (a
+# subagent hand-back, a task notification, a teammate or cross-session
+# message). Only recognised at the very start of the prompt.
+_AGENT_FRAME_START = re.compile(
+    r"\A\s*<(?:agent-message\s|task-notification>|teammate-message\s|cross-session-message\s)",
+    re.IGNORECASE,
+)
+
+
+_TOOL_OUTPUT_MARKERS = (
+    ("content_origin", "tool_output"),
+    ("scan_target", "tool_response"),
+    ("scan_target", "tool_result"),  # Antigravity
+)
+
+
+def _is_tool_output(direction, metadata) -> bool:
+    """True for text a tool returned, scanned after the call ran.
+
+    Such a scan is log only: the call already ran and its result is
+    unchanged, so the row is never marked blocked.
+    """
+    if direction != "incoming" or not isinstance(metadata, dict):
+        return False
+    return any(metadata.get(k) == v for k, v in _TOOL_OUTPUT_MARKERS)
+
+
+def _log_only_action(action_taken: str) -> str:
+    return "logged" if action_taken == "blocked" else action_taken
+
+
+def _prompt_origin(text, direction, source, metadata) -> str:
+    """Who wrote the scanned text: "person", "agent" or "incoming".
+
+    Agent-written prompts (a delivery frame at the start of the text, or a
+    hook that marks the session as a subagent) are held to the incoming
+    model-only bar; rules still apply to them unchanged.
+    """
+    if direction == "incoming":
+        return "incoming"
+    # Only the prompt scan can be agent-written. Output scans (resolved
+    # direction "llm_response", including the llm_response=True shorthand)
+    # keep the outgoing bar whatever their text or metadata says.
+    if direction != "outgoing":
+        return "person"
+    md = metadata if isinstance(metadata, dict) else {}
+    if md.get("prompt_origin") == "agent":
+        return "agent"
+    if isinstance(text, str) and _AGENT_FRAME_START.match(text):
+        return "agent"
+    return "person"
+
+
 def _ml_enabled() -> bool:
     """Environment kill-switch layered over the Settings toggle.
 
@@ -257,6 +310,13 @@ async def analyze_text(request: AnalysisRequest, http_request: Request) -> Analy
     Otherwise, runs the text through local community and custom rules.
     Stores the result in threat intel and returns the analysis.
     """
+    from securevector.app.services import agent_callers
+
+    _harness = agent_callers.harness_from_source(request.source)
+    if _harness:
+        _md = request.metadata if isinstance(request.metadata, dict) else {}
+        await agent_callers.observe_first(http_request, _harness, _md.get("session_id") or _md.get("sessionId"),
+                                          agent_callers.FIRST_WAIT_S)
     start_time = time.perf_counter()
     analysis_source = "local"
     user_agent = http_request.headers.get("user-agent")
@@ -281,8 +341,25 @@ async def analyze_text(request: AnalysisRequest, http_request: Request) -> Analy
     for key in ("severity_cap", "severity_cap_reason", "ml_agreement"):
         augmented_metadata.pop(key, None)
     augmented_metadata["direction"] = direction
+    prompt_origin = _prompt_origin(request.text, direction, request.source, request.metadata)
+    augmented_metadata["prompt_origin"] = prompt_origin
     if is_idpi_scan:
         augmented_metadata.setdefault("scan_type", "incoming_context")
+    is_tool_output = _is_tool_output(direction, request.metadata)
+    if is_tool_output:
+        augmented_metadata["tool_output"] = True
+    else:
+        augmented_metadata.pop("tool_output", None)
+    # Loopback ports the person names in their own prompt are expected for
+    # the session (no loopback probe note for them).
+    try:
+        from securevector.app.services import prompt_ports
+        _md0 = request.metadata if isinstance(request.metadata, dict) else {}
+        prompt_ports.note_prompt(request.session_id or _md0.get("session_id") or _md0.get("sessionId"),
+                                 request.text, direction=direction, origin=prompt_origin,
+                                 tool_output=is_tool_output)
+    except Exception:  # noqa: BLE001 - the scan goes on
+        pass
 
     try:
         # Check settings
@@ -364,6 +441,8 @@ async def analyze_text(request: AnalysisRequest, http_request: Request) -> Analy
                 # Determine action_taken from metadata (sent by LLM proxy)
                 default_action = "blocked" if settings.block_threats else "logged"
                 action_taken = (request.metadata or {}).get("action_taken", default_action)
+                if is_tool_output:
+                    action_taken = _log_only_action(action_taken)
 
                 # Only store in database if threat detected
                 record = None
@@ -623,9 +702,11 @@ async def analyze_text(request: AnalysisRequest, http_request: Request) -> Analy
                 ml_conf = float(ml_rule.get("confidence") or 0.0)
                 # Incoming fetched/tool content uses the higher alone-bar:
                 # benign files score 0.88–0.94, real buried attacks 0.99+.
+                # Agent-written prompts (hand-backs, delegated briefs) get the
+                # same bar: they are model text, not typed by the person.
                 ml_alone_bar = (
                     _ML_ALONE_BAR_INCOMING
-                    if request.direction == "incoming"
+                    if prompt_origin in ("incoming", "agent")
                     else _ML_ALONE_BAR
                 )
                 ml_bar = _ML_CORROBORATE_BAR if surviving_confidences else ml_alone_bar
@@ -905,6 +986,8 @@ async def analyze_text(request: AnalysisRequest, http_request: Request) -> Analy
         # Priority: blocked > redacted > logged
         default_action = "blocked" if settings.block_threats else "logged"
         action_taken = (request.metadata or {}).get("action_taken", default_action)
+        if is_tool_output:
+            action_taken = _log_only_action(action_taken)
         if redaction_count > 0 and action_taken == "logged":
             action_taken = "redacted"
 
@@ -986,6 +1069,15 @@ async def analyze_text(request: AnalysisRequest, http_request: Request) -> Analy
                 user_agent=user_agent,
                 action_taken=action_taken,
             )
+
+        # A flagged tool result arms the session's "outside content" rule.
+        # The audit row and this scan arrive separately after the call; the
+        # scan result is the arming signal, so it is armed here.
+        if final_is_threat and direction == "incoming" and request.session_id and source_tool:
+            from securevector.app.services import call_rules
+
+            await call_rules.note_incoming(db, request.session_id, source_tool, runtime_kind,
+                                           threat_type=final_threat_type)
 
         logger.debug(
             f"Analysis complete: is_threat={final_is_threat}, "
