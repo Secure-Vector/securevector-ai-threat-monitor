@@ -34,6 +34,56 @@ class CallRulesRepository:
             (session_id, ts if cred else None, ts if outside else None, ts),
         )
 
+    async def arm(self, session_id: str, ts: str, *, cred_level: Optional[str] = None,
+                  outside: bool = False) -> None:
+        """Arm the credential rule (at a level) and or the outside rule at
+        `ts`, remembering the session's call count at that moment so the
+        arming can expire after a number of calls."""
+        if not (cred_level or outside):
+            return
+        await self.db.execute(
+            "INSERT INTO session_rule_state (session_id, cred_read_at, cred_level, cred_call, "
+            "outside_read_at, outside_call, updated_at) VALUES (?, ?, ?, 0, ?, 0, ?) "
+            "ON CONFLICT(session_id) DO UPDATE SET "
+            "cred_read_at = COALESCE(excluded.cred_read_at, cred_read_at), "
+            "cred_level = COALESCE(excluded.cred_level, cred_level), "
+            "cred_call = CASE WHEN excluded.cred_read_at IS NOT NULL THEN call_count ELSE cred_call END, "
+            "outside_read_at = COALESCE(excluded.outside_read_at, outside_read_at), "
+            "outside_call = CASE WHEN excluded.outside_read_at IS NOT NULL THEN call_count ELSE outside_call END, "
+            "updated_at = excluded.updated_at",
+            (session_id, ts if cred_level else None, cred_level, ts if outside else None, ts),
+        )
+
+    async def count_call(self, session_id: str) -> None:
+        """One more tool call in a session that has a rule row."""
+        await self.db.execute(
+            "UPDATE session_rule_state SET call_count = COALESCE(call_count, 0) + 1 WHERE session_id = ?",
+            (session_id,),
+        )
+
+    async def touch_call(self, session_id: str, ts: str) -> None:
+        """Stamp the last call of a session that has a rule row."""
+        await self.db.execute(
+            "UPDATE session_rule_state SET last_call_at = ? WHERE session_id = ?", (ts, session_id))
+
+    async def clear_project(self, session_id: str, ts: str) -> None:
+        """Clear the outside rule, and the credential rule only when it is
+        armed at project level."""
+        await self.db.execute(
+            "UPDATE session_rule_state SET cleared_outside_at = ?, "
+            "cleared_cred_at = CASE WHEN COALESCE(cred_level, 'home') = 'project' THEN ? ELSE cleared_cred_at END, "
+            "updated_at = ? WHERE session_id = ?",
+            (ts, ts, ts, session_id),
+        )
+
+    async def clear_all(self, session_id: str, ts: str) -> None:
+        """Clear both rules for a session that has a rule row."""
+        await self.db.execute(
+            "UPDATE session_rule_state SET cleared_cred_at = ?, cleared_outside_at = ?, updated_at = ? "
+            "WHERE session_id = ?",
+            (ts, ts, ts, session_id),
+        )
+
     async def clear(self, session_id: str, ts: str, *, cred: bool = False, outside: bool = False) -> None:
         """Stamp the clear time of one or both rules."""
         if not (cred or outside):
@@ -103,7 +153,7 @@ class CallRulesRepository:
     async def holds_by_mode(self, session_id: str, rules=None) -> dict:
         """This session's hold events counted per mode, for the given rule
         ids only when `rules` is set. Reads only."""
-        sql = "SELECT mode, COUNT(*) AS n FROM response_holds WHERE session_id = ?"
+        sql = "SELECT mode, COUNT(*) AS n FROM response_holds WHERE session_id = ? AND outcome IS NULL"
         args: tuple = (session_id,)
         ids = [r for r in rules or () if r]
         if ids:

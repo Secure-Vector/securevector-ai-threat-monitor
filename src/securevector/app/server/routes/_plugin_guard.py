@@ -81,10 +81,14 @@ async def require_local_origin(request: Request) -> None:
 
 
 async def _not_a_governed_task(request: Request) -> None:
-    """Installing or removing a Guard is a person's change: a governed task
-    may not change its own Guard (services/decisions.py)."""
+    """Installing or removing a Guard is a person's change: the per-run UI
+    token the page attaches, and a governed task may not change its own
+    Guard (services/decisions.py)."""
+    from securevector.app.server.routes.jit_access import _require_ui_token
     from securevector.app.services import confirmations, decisions
 
+    if not confirmations.is_replay(request):
+        _require_ui_token(request.headers.get("x-sv-ui-token"))
     await decisions.refuse_governed_caller(request)
     # The person confirms the install or removal on this computer first.
     await confirmations.gate(request)

@@ -572,43 +572,6 @@ html.desktop-mac .header {
 }
 
 /* Output Scan Toggle - Smart Output Detection */
-/* Block Mode Toggle */
-.block-mode-toggle-wrapper {
-    margin-right: 8px;
-}
-
-.block-mode-toggle-btn {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    padding: 8px 12px;
-    background: var(--bg-tertiary);
-    border: 1px solid var(--border-default);
-    border-radius: var(--radius-md);
-    color: var(--text-secondary);
-    font-size: 12px;
-    font-weight: 500;
-    cursor: pointer;
-    transition: all var(--transition-fast);
-}
-
-.block-mode-toggle-btn:hover {
-    border-color: var(--danger);
-    color: var(--text-primary);
-}
-
-.block-mode-toggle-btn.active {
-    background: rgba(239, 68, 68, 0.15);
-    border-color: var(--danger);
-    color: var(--danger);
-}
-
-.block-mode-toggle-btn svg {
-    width: 16px;
-    height: 16px;
-    flex-shrink: 0;
-}
-
 /* Output Scan Toggle */
 .output-scan-toggle-wrapper {
     margin-right: 8px;
@@ -10646,3 +10609,19 @@ html.desktop-mac .sidebar-product-rail { padding-top: var(--titlebar-inset); }
 
 .rt-guide-link { color: var(--accent-primary); text-decoration: none; }
 .rt-guide-link:hover { text-decoration: underline; }
+
+/* Terminal session request card (components/terminal-request.js), shared by
+   Tool Permissions and the Agent Sessions inbox. Neutral: only the buttons
+   carry the accent. */
+.tr-card { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; min-width: 0; width: 100%; }
+.tr-label { display: inline-block; font-size: 10.5px; font-weight: 700; letter-spacing: .02em; padding: 1px 8px; border-radius: 999px; background: var(--bg-secondary); color: var(--text-muted); border: 1px solid var(--border-default); }
+.tr-tool { font-size: 12px; color: var(--text-secondary); }
+.tr-rule { font-size: 13px; color: var(--text-secondary); line-height: 1.45; }
+.tr-rule-title { font-weight: 700; color: var(--text-primary); }
+.tr-rule-reason { color: var(--text-secondary); }
+.tr-cmd { align-self: stretch; margin: 2px 0 0; padding: 8px 11px; background: var(--bg-primary); border: 1px solid var(--border-default); border-radius: var(--radius-md); font-family: ui-monospace, Menlo, 'Fira Code', monospace; font-size: 12.5px; line-height: 1.5; color: var(--text-primary); white-space: pre-wrap; word-break: break-word; max-height: 240px; overflow: auto; }
+.tr-more, .tr-ref { font-size: 11px; color: var(--text-muted); }
+.tr-detail, .tr-folder { font-size: 12px; color: var(--text-secondary); word-break: break-all; }
+.tr-note, .tr-similar { font-size: 12px; color: var(--text-secondary); }
+.tr-show-all { align-self: flex-start; }
+.tr-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 4px; }

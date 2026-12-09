@@ -10,7 +10,7 @@ Options:
     --web             Run in web browser mode (no desktop window)
     --proxy           Start LLM proxy for any app
     --openclaw        Enable OpenClaw integration (auto-patches pi-ai)
-    --proxy-port PORT Proxy listen port (default: 8742)
+    --proxy-port PORT Proxy listen port (default: app port + 1, so 8742)
     --provider NAME   LLM provider: openai, anthropic, ollama, groq, etc.
     --mode MODE       Proxy mode: analyze (log only) or block (stop threats)
     --revert-proxy    Undo OpenClaw setup (restore original files)
@@ -1591,8 +1591,8 @@ def _handle_enroll() -> None:
         print(f"Enrollment failed: {exc} (code: {exc.code})", file=sys.stderr)
         if exc.code == "device_id_collision":
             print(
-                "  → Cloned VM detected. Run `POST /api/system/device-id/reset` "
-                "via the local app or curl, then retry enrollment with a fresh token.",
+                "  → Cloned VM detected. Run `securevector-app --reset-device-id`, "
+                "then retry enrollment with a fresh token.",
                 file=sys.stderr,
             )
         sys.exit(1)
@@ -1668,6 +1668,43 @@ def _warn_if_sessions_live(name: str) -> None:
         "Removing the Guard does not stop them. They keep running with nothing\n"
         "watching them, and nothing records when governance ended.\n"
     )
+
+
+def _take_instance_lock(port: int) -> None:
+    """One running app per data folder (see utils.instance_lock): a second
+    start exits with one plain line."""
+    from securevector.app.utils import instance_lock
+
+    try:
+        instance_lock.acquire(port)
+    except instance_lock.AlreadyRunning as exc:
+        print(f"SecureVector is already running on port {exc.port}.")
+        sys.exit(1)
+
+
+def _handle_reset_device_id() -> int:
+    """Reset the device id in process (no server needed), with the same
+    function the reset route uses. Re-enrollment is needed afterwards.
+    Refused while the app runs: it keeps the old id in memory."""
+    from securevector.app.server.routes import device_admin
+    from securevector.app.utils import instance_lock
+
+    running = instance_lock.holder()
+    if running is not None:
+        print(f"SecureVector is running on port {running.get('port')}. Stop it, then run this again.",
+              file=sys.stderr)
+        return 1
+
+    try:
+        new_id, enrolled_cleared = device_admin.reset_device_identity()
+    except Exception as exc:  # noqa: BLE001
+        print(f"Device ID reset failed: {exc}", file=sys.stderr)
+        return 1
+    print(f"Device ID reset. New device ID: {new_id}")
+    if enrolled_cleared:
+        print("Enrollment was cleared.")
+    print("Re-enroll with `securevector-app enroll <token>`.")
+    return 0
 
 
 def _handle_update_plugins() -> int:
@@ -1813,8 +1850,20 @@ def _handle_plugin_command(args) -> None:
     sys.exit(0 if ok is None or ok is True else 1)
 
 
+def _proxy_provider_choices() -> list:
+    """Provider names for --provider, from the proxy's provider table."""
+    from securevector.integrations.openclaw_llm_proxy import LLMProxy
+
+    return list(LLMProxy.PROVIDERS.keys())
+
+
 def main() -> None:
     """Main entry point."""
+    # First: in a frozen build a process started by multiprocessing runs
+    # its task here and exits, never the app (a no-op when not frozen).
+    import multiprocessing
+
+    multiprocessing.freeze_support()
     # Guardian ML runtime: installers (PyInstaller) bundle the model weights at
     # models/guardian.runtime.json.gz inside the frozen tree (sys._MEIPASS). Point
     # svguardian at it so the local ML layer works fully offline from first launch
@@ -1930,7 +1979,7 @@ Examples:
     parser.add_argument(
         "--provider",
         type=str,
-        choices=["openai", "anthropic", "groq", "cerebras", "mistral", "xai", "gemini", "moonshot", "minimax", "deepseek", "together", "cohere"],
+        choices=_proxy_provider_choices(),
         default="openai",
         help="Single LLM provider to proxy. Ignored if --multi is set",
     )
@@ -1964,6 +2013,11 @@ Examples:
         help="Install a SecureVector Guard plugin (claude-code, openclaw, codex, copilot-cli, cursor, opencode, or antigravity) or the Hermes cost plugin (hermes) and exit",
     )
     parser.add_argument(
+        "--reset-device-id",
+        action="store_true",
+        help="Reset this device's ID (for a cloned machine), clear enrollment and exit",
+    )
+    parser.add_argument(
         "--update-plugins",
         action="store_true",
         help="Update every installed SecureVector plugin whose files differ from this version and exit",
@@ -1988,6 +2042,8 @@ Examples:
         return
     if args.update_plugins:
         sys.exit(_handle_update_plugins())
+    if args.reset_device_id:
+        sys.exit(_handle_reset_device_id())
 
     # If --port / --host were not explicitly passed, prefer values from svconfig.yml
     explicit_args = {a.lstrip("-").replace("-", "_") for a in sys.argv[1:] if a.startswith("-")}
@@ -2028,12 +2084,10 @@ Examples:
         # best effort: a failure here must not interrupt the caller
         pass
 
-    # Auto-compute proxy port: CLI > config file > (server port + 1)
-    if args.proxy_port is None:
-        if _proxy_port_cfg is not None:
-            args.proxy_port = _proxy_port_cfg
-        else:
-            args.proxy_port = args.port + 1
+    # Proxy port: the flag, a port the person set in svconfig.yml, else
+    # server port + 1 (see choose_proxy_port).
+    from securevector.app.utils.config_file import choose_proxy_port
+    args.proxy_port = choose_proxy_port(args.proxy_port, _proxy_port_cfg, args.port)
 
     # Expose ports to the FastAPI process via env vars so proxy routes use the right ports
     os.environ['SV_PROXY_PORT'] = str(args.proxy_port)
@@ -2120,6 +2174,7 @@ Examples:
 
         if args.web:
             # Run both web server and LLM proxy together
+            _take_instance_lock(args.port)
             run_web_with_llm_proxy(args.host, args.port, args.provider, args.proxy_port, args.verbose, args.mode, args.multi, args.openclaw, proxy_host=_proxy_host_cfg)
             return
         else:
@@ -2232,6 +2287,9 @@ Examples:
               f"{args.port} (proxy on {args.proxy_port}).")
         print(f"     App: http://{args.host}:{args.port}\n")
 
+    # One running app per data folder, held until this process ends.
+    _take_instance_lock(args.port)
+
     # Check dependencies
     try:
         check_app_dependencies()
@@ -2289,4 +2347,7 @@ Examples:
 
 
 if __name__ == "__main__":
+    import multiprocessing
+
+    multiprocessing.freeze_support()
     main()

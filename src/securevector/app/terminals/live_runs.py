@@ -205,6 +205,10 @@ EVENT_KINDS = frozenset(
         "worktree_removed",
     }
 )
+# Kinds written to the local task trail only, never sent in the Live Runs
+# export: `attach_refused` (routes.py, the caller check on the live terminal
+# connection refused a peer inside an agent process tree).
+LOCAL_EVENT_KINDS = frozenset({"attach_refused"})
 # `shutdown` (server/app.py's stop_all on a clean web shutdown) and `quit`
 # (main.py's stop_all on the desktop app's own quit) are the two origins
 # stop_all actually passes; both were missing, so the two most common ways a
@@ -1019,7 +1023,7 @@ async def emit(
     """
     try:
         sink = _sink
-        if sink is None:
+        if sink is None or kind in LOCAL_EVENT_KINDS:
             return False
         if not await cloud_connected():
             return False

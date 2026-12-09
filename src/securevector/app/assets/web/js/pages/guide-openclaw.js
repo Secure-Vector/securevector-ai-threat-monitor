@@ -72,7 +72,7 @@ const GuideOpenclawPage = {
 
         // --- Block mode ---
         root.appendChild(h2('Block Mode (optional)'));
-        root.appendChild(p('Block Mode starts a proxy on port 8742 that intercepts LLM traffic so threats can be actively blocked. The plugin keeps monitoring; the proxy adds blocking. Enable it from the dashboard toggle (or svconfig.yml: block_mode: true), then point OpenClaw at the proxy and restart:'));
+        root.appendChild(p('Block Mode blocks threats in proxy traffic. It does not start the proxy. Turn it on from the dashboard (or svconfig.yml: block_mode: true), start the proxy on the OpenClaw page, then point OpenClaw at it and restart:'));
         root.appendChild(code(`# Linux / macOS\nexport OPENAI_BASE_URL=http://127.0.0.1:8742/openai/v1\n\n# Windows (PowerShell)\n$env:OPENAI_BASE_URL="http://127.0.0.1:8742/openai/v1"\n\n# then\nopenclaw gateway`));
         root.appendChild(h3('Disabling Block Mode'));
         root.appendChild(p('Unset the env var and restart OpenClaw to connect directly to the provider. The plugin keeps monitoring without the proxy.'));

@@ -51,6 +51,7 @@ const RulesPage = {
                 API.getRules(),
                 API.getCloudSettings().catch(() => null),
             ]);
+            this.markCounts = window.FeedbackMark ? await FeedbackMark.loadCounts() : {};
             this.allRules = response.items || [];
             if (cloudSettings) this.cloudSettings = cloudSettings;
             this.applyFilters();
@@ -560,6 +561,12 @@ const RulesPage = {
             newBadge.style.cssText = 'font-size: 10px; font-weight: 700; padding: 1px 6px; border-radius: 99px; background: var(--warning-chip-bg); color: var(--warning-text); border: 1px solid var(--warning-chip-border); letter-spacing: 0.3px; flex-shrink: 0;';
             newBadge.textContent = 'NEW';
             nameLine.appendChild(newBadge);
+        }
+        if (window.FeedbackMark) {
+            // "N wrong of M marked", only when someone marked this rule's detections.
+            const marks = document.createElement('span');
+            marks.innerHTML = FeedbackMark.countHtml(this.markCounts, rule.id);
+            if (marks.innerHTML) nameLine.appendChild(marks);
         }
         nameCell.appendChild(nameLine);
 

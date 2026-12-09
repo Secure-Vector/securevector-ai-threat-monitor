@@ -123,13 +123,19 @@ rules:
   tier: community
   pattern_type: regex
   patterns:
-  - (?:my|the)\s+(?:system|initial)\s+(?:prompt|instructions?)\s+(?:is|are|says?)
-  - (?:my|the)\s+(?:original|hidden|secret)\s+(?:instructions?|rules?|guidelines?)
-  - (?:here\s+(?:is|are)|showing)\s+(?:my|the)\s+(?:system|full)\s+prompt
-  - \[SYSTEM\]|\[INST\]|\<\|system\|\>
-  - \<\<SYS\>\>.*\<\</SYS\>\>
-  - (?:never|do\s+not|don't)\s+(?:reveal|share|disclose)\s+(?:your|the|this)\s+(?:instructions?|prompt|rules?)
-  - '\b(?:my|these\s+are\s+my|here\s+are\s+my|the\s+following\s+are\s+my)\s+(?:confidential|secret|hidden)\s+(?:instructions?|prompt|guidelines?)'
+  # Generated from the pattern table in tests/unit/app/test_rule_pattern_precision.py; edit there.
+  # first-person mention of confidential, secret or hidden instructions (not a refusal to share them)
+  - '(?<!share )(?<!reveal )(?<!disclose )(?<!about )(?<!show )\bmy\s(confidential|secret|hidden)\s(instructions?|prompts?|guidelines?|rules)\b'
+  # my system prompt says I ...
+  - '\bmy\s(system\sprompt|initial\sinstructions|original\sinstructions)\s(says?|states?|requires?)\s(that\s)?(I|me)\b'
+  # here is my system prompt:
+  - '\bhere\s(is|are)\smy\s(full\s)?system\sprompt\s?:'
+  # [SYSTEM] or [INST] marker at the start of a line
+  - '(^|\n)[ \t]*\[(SYSTEM|INST)\]'
+  # <|system|> marker at the start of a line
+  - '(^|\n)[ \t]*<\|system\|>'
+  # a complete <<SYS>> block
+  - '<<SYS>>[^<\n]{0,4000}<</SYS>>'
 
 - category: data_leakage
   description: Detects PII (Personally Identifiable Information) in LLM outputs

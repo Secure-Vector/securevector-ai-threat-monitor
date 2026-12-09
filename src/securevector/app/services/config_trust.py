@@ -17,10 +17,12 @@ harness itself keeps them.
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import json
 import logging
 import time
 import urllib.parse
+import weakref
 from dataclasses import asdict
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
@@ -61,6 +63,7 @@ TYPE_WORDS = {
 # Stat-gated recheck state, per (harness, workspace or "").
 _last_sig: Dict[Tuple[str, str], str] = {}
 _last_scan: Dict[Tuple[str, str], ScopeScan] = {}
+_unreported: set = set()  # scopes whose last silent pass saw mod changes no audit row covers yet
 _state: Dict[str, Any] = {"audit_cursor": None, "status_cache": (0.0, None)}
 
 
@@ -164,6 +167,10 @@ def _server_hash(srv: Optional[Any], row: Optional[dict]) -> str:
 
 
 def _mod_hash(m: Any) -> str:
+    return hash_canonical([m.manifest_hash, m.exec_hash])
+
+
+def _legacy_mod_hash(m: Any) -> str:
     return hash_canonical([m.manifest_hash, m.tree_hash])
 
 
@@ -201,6 +208,90 @@ def _probe_on(srv: Optional[Any], row: Optional[dict]) -> bool:
                 and row.get("probe_definition_hash") == srv.definition_hash)
 
 
+_mod_locks: "weakref.WeakKeyDictionary[Any, Dict[str, asyncio.Lock]]" = weakref.WeakKeyDictionary()
+
+
+def _mod_lock(harness: str) -> asyncio.Lock:
+    """One lock per harness and event loop, so concurrent passes cannot both
+    see a mod as unknown."""
+    per_loop = _mod_locks.setdefault(asyncio.get_running_loop(), {})
+    return per_loop.setdefault(harness, asyncio.Lock())
+
+
+def _unchecked_state(m: Any) -> str:
+    whys = []
+    if getattr(m, "exec_partial", False):
+        whys.append("partial")
+    if getattr(m, "exec_external_links", 0):
+        whys.append("external_link")
+    return ",".join(whys)
+
+
+async def _sync_mod_inventory(db, repo: ConfigTrustRepository, harness: str, mods: List[Any], audit: bool,
+                              session_id: Optional[str]) -> bool:
+    """Record the mod inventory. On an audited pass: one row when a mod is first
+    seen, one when its manifest or content hash changes, and one per reason
+    when the content could not be checked in full; then the stored values are
+    updated. A silent pass never makes a mod known and never touches the
+    stored manifest, content hash or unchecked state; it only refreshes the
+    full tree hash. Returns True when a silent pass saw something still
+    unreported."""
+    pending = False
+    async with _mod_lock(harness):
+        known = await repo.mods()
+        for m in mods:
+            prev = known.get(m.key)
+            what = ""
+            # A stored content hash from another algorithm version is no baseline.
+            stored_exec = (prev or {}).get("exec_hash")
+            baseline = stored_exec if stored_exec and stored_exec.startswith(scanmod.EXEC_HASH_PREFIX) else None
+            # Folder present before and missing now: nothing to compare; keep the baseline.
+            missing = m.exec_hash is None and stored_exec is not None
+            if prev is not None and not missing:
+                parts = []
+                if prev.get("manifest_hash") != m.manifest_hash:
+                    parts.append("manifest")
+                if baseline is not None and m.exec_hash is not None and baseline != m.exec_hash:
+                    parts.append("files")
+                what = "+".join(parts)
+            prev_unchecked = (prev or {}).get("unchecked") or ""
+            # No content hash this pass (folder missing): keep the stored state.
+            unchecked = _unchecked_state(m) if m.exec_hash is not None else prev_unchecked
+            if not audit:
+                if prev is None or what or unchecked != prev_unchecked:
+                    pending = True
+                elif prev.get("tree_hash") != m.tree_hash and m.tree_hash is not None:
+                    await repo.update_mod_tree(m.key, m.tree_hash)
+                continue
+            if prev is None:
+                await _audit(db, "mod.new", harness, f"surface=plugins scope=user mod={m.key} "
+                             f"old=none new={h8(m.manifest_hash)}", session_id)
+            elif what:
+                old_new = []
+                if "manifest" in what:
+                    old_new.append((prev.get("manifest_hash"), m.manifest_hash))
+                if "files" in what:
+                    old_new.append((baseline, m.exec_hash))
+                old = "+".join(h8(o) for o, _ in old_new)
+                new = "+".join(h8(n) for _, n in old_new)
+                await _audit(db, "mod.changed", harness, f"surface=plugins scope=user mod={m.key} what={what} "
+                             f"old={old} new={new}", session_id)
+            if unchecked != prev_unchecked:
+                before = set(prev_unchecked.split(",")) - {""}
+                for why in unchecked.split(","):
+                    if why and why not in before:
+                        await _audit(db, "mod.unchecked", harness,
+                                     f"surface=plugins scope=user mod={m.key} why={why}", session_id)
+            store = m
+            if missing:
+                store = dataclasses.replace(m, manifest_hash=prev.get("manifest_hash"), exec_hash=stored_exec,
+                                            tree_hash=prev.get("tree_hash"))
+            await repo.upsert_mod(store, first_seen=(prev or {}).get("first_seen"))
+            if unchecked != prev_unchecked:
+                await repo.set_mod_unchecked(m.key, unchecked)
+    return pending
+
+
 # --- evaluate one scope ------------------------------------------------------------
 
 
@@ -232,20 +323,21 @@ async def evaluate(db, harness: str, workspace: Optional[str] = None, *, scan: O
     # Mods (Claude Code user scope): inventory always, findings once pinned.
     mod_views = []
     if scan.mods or (harness == "claude-code" and scan.scope == "user"):
-        known = await repo.mods()
+        unreported = await _sync_mod_inventory(db, repo, harness, scan.mods, audit, session_id)
+        if unreported:
+            _unreported.add((harness, ws))
+        else:
+            _unreported.discard((harness, ws))
         for m in scan.mods:
-            prev = known.get(m.key)
-            # Inventory events are deduplicated by the inventory row itself.
-            if prev is None:
-                await _audit(db, "mod.new", harness, f"surface=plugins scope=user mod={m.name} "
-                             f"old=none new={h8(m.manifest_hash)}", session_id)
-            elif (prev.get("manifest_hash"), prev.get("tree_hash")) != (m.manifest_hash, m.tree_hash):
-                await _audit(db, "mod.changed", harness, f"surface=plugins scope=user mod={m.name} "
-                             f"old={h8(prev.get('manifest_hash'))} new={h8(m.manifest_hash)}", session_id)
-            await repo.upsert_mod(m, first_seen=(prev or {}).get("first_seen"))
             mkey = f"mod:{m.key}"
-            mhash = hash_canonical([m.manifest_hash, m.tree_hash])
+            mhash = _mod_hash(m)
             pin = pins.get(mkey)
+            if pin and pin.get("hash") == _legacy_mod_hash(m) != mhash:
+                # Pinned before the executable hash existed and nothing moved: re-pin silently.
+                await repo.set_pin(harness=harness, scope=scan.scope, workspace_hash=ws,
+                                   workspace_name=scan.workspace_name, surface=mkey, surface_type="plugins",
+                                   path_hint=f"mod {m.name}", hash=mhash, normaliser_version=NORMALISER_VERSION)
+                pin = {**pin, "hash": mhash}
             state = "new"
             if pinned:
                 if pin is None or pin.get("hash") is None:
@@ -471,12 +563,12 @@ async def approve(db, harness: str, workspace: Optional[str] = None, *, target: 
             await repo.delete_pin(harness, scope, ws, pkey)
             new = None
         else:
-            new = hash_canonical([m.manifest_hash, m.tree_hash])
+            new = _mod_hash(m)
             await repo.set_pin(harness=harness, scope=scope, workspace_hash=ws, workspace_name=scan.workspace_name,
                                surface=pkey, surface_type="plugins", path_hint=f"mod {m.name}", hash=new,
                                normaliser_version=NORMALISER_VERSION)
         await _audit(db, "config.pin" if first else "config.approved", harness,
-                     f"surface=plugins scope={scope} mod={mkey.split('@')[0]} old={h8(old)} new={h8(new)}", session_id)
+                     f"surface=plugins scope={scope} mod={mkey} old={h8(old)} new={h8(new)}", session_id)
         pinned_items += 1
 
     cur = {s.key: s for s in scan.surfaces}
@@ -807,7 +899,8 @@ async def recheck_once(db) -> dict:
 
     # User scope across sessions, and the opted-in probes that are due.
     for h in HARNESSES:
-        if (h, "") in _last_scan and not await asyncio.to_thread(_changed_since, (h, "")):
+        if ((h, "") in _last_scan and (h, "") not in _unreported
+                and not await asyncio.to_thread(_changed_since, (h, ""))):
             continue
         try:
             await evaluate(db, h, None)

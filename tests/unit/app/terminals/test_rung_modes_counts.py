@@ -16,6 +16,15 @@ def _hold(db, sid, harness, mode, when=NOW):
     asyncio.run(ResponseRungsRepository(db).record_hold(sid, harness, mode, "step_up", rr._iso(when)))
 
 
+def test_a_fresh_install_reports_the_credential_rule_default(env):  # noqa: F811
+    # No agent tool seen yet, so no mode rows: the default in force is still
+    # reported, for the page to show.
+    client, _m, _ws, _db = env
+    body = client.get("/api/terminals/rungs/modes", headers=AUTH).json()
+    assert body["modes"] == []
+    assert body["rule_default"] == rr.CRED_DEFAULT_NOTE
+
+
 def test_shadow_hold_is_would_have_not_taken(env):  # noqa: F811
     client, _m, _ws, db = env
     _hold(db, "s1", "claude-code", "shadow")

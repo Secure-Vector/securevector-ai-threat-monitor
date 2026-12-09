@@ -42,7 +42,8 @@ test('tiles are four plain-word numbers with neutral counts', () => {
   for (const w of ['Unusual sessions', 'Config changes to review', 'Automatic actions', 'Permission checks']) {
     assert.ok(html.includes(w), w);
   }
-  assert.match(html, /Automatic actions[\s\S]*dr-tile-sub">nothing enforced \(test mode\)</);
+  // No modes loaded reads as Off, not test mode.
+  assert.match(html, /Automatic actions[\s\S]*dr-tile-sub">off</);
   assert.match(html, /12 checks \u00b7 1 denied before it ran/);
   assert.doesNotMatch(html, /Detect|Harden|Respond|Pre-flight|Shadow/);
   assert.match(html, /to review · this device · last 7 days/);
@@ -308,8 +309,8 @@ test('fleet row copy rules and cache pins', () => {
   const src = read('js/pages/detection-response.js');
   const block = src.slice(src.indexOf('_fleetHtml(cloud)'), src.indexOf('_bindFleet(slot)'));
   assert.doesNotMatch(block, /—|–|firewall|Mission Control|GovRun|\bADR\b|banner/i);
-  assert.match(read('index.html'), /detection-response\.js\?v=29/);
-  assert.match(read('index.html'), /styles\.css\?v=503/);
+  assert.match(read('index.html'), /detection-response\.js\?v=30/);
+  assert.match(read('index.html'), /styles\.css\?v=504/);
 });
 
 test('plain-language pass: Review label and heading, Launch first, one card status line', () => {
@@ -641,6 +642,15 @@ test('stop switch: one per agent tool, off by default, with the approval caption
   assert.match(html, /In test mode: records what it would stop, stops nothing\./);
   assert.doesNotMatch(html.replace(/<[^>]+>/g, ' '), /\u2014|rung|drift|attack|rogue|trifecta|\bADR\b/i);
   assert.match(P._stopHtml({ modes: [] }), /start in test mode/);
+  // Before any mode is chosen the credential rule is On for home credentials.
+  const unchosen = P._stopHtml({ modes: [{ harness: 'codex', mode: 'shadow', rule_default: 'Until you choose: credential rule On for home credentials, Test for project .env files.' }] });
+  assert.match(unchosen, /Until you choose: credential rule On for home credentials/);
+  // Fresh install: the default the server reports is in force, with a link
+  // to where the mode (Off included) is chosen. The page keeps no copy.
+  const fresh = P._stopHtml({ modes: [], rule_default: 'Until you choose: credential rule On for home credentials, Test for project .env files.' });
+  assert.match(fresh, /credential rule On for home credentials, Test for project \.env files/);
+  assert.match(fresh, /data-dr-cred-change>Change</);
+  assert.doesNotMatch(P._stopHtml({ modes: [], rule_default: null }), /Until you choose|credential rule On/);
 });
 
 test('session rows show Stopped or Would have stopped (test mode)', () => {
@@ -656,4 +666,53 @@ test('the stop switch posts on or off through the UI-token write', () => {
   const api = read('js/api.js');
   assert.match(api, /async terminalsStopSwitch\(harness, on\) \{\n\s+return this\._terminalsUiWrite\(`\/api\/terminals\/rungs\/stop\/\$\{encodeURIComponent\(harness\)\}`, \{ on: !!on \}\);/);
   assert.match(read('js/pages/detection-response.js'), /<div data-dr-stop-host id="dr-sec-stop"><\/div>/);
+});
+
+test('automatic actions: a missing mode reads Off, never test mode', () => {
+  const P = loadPage();
+  assert.match(P._respondTile({}), /dr-tile-sub">off</);
+  assert.match(P._respondTile({ modes: [] }), /dr-tile-sub">off</);
+  assert.match(P._respondTile({ modes: [{ mode: 'off' }] }), /dr-tile-sub">off</);
+  assert.match(P._respondTile({ modes: [{ mode: 'off' }, { mode: 'shadow' }], would_have: 2 }), /would have held 2 \(test mode\)/);
+  const html = P._stopHtml({ modes: [{ harness: 'codex', mode: 'off', stop_high: false }] });
+  assert.match(html, /rung-mode-state">Off</);
+  assert.doesNotMatch(html, /In test mode/);
+});
+
+test('the agent tool row shows test-mode rule events, app and terminal sessions apart', () => {
+  const P = loadPage();
+  const html = P._stopHtml({ modes: [
+    { harness: 'claude-code', mode: 'shadow', stop_high: false, test_events: { app: 1, terminal: 4 } },
+    { harness: 'codex', mode: 'shadow', stop_high: false },
+  ] });
+  assert.equal((html.match(/Rule events in test mode: 1 from app sessions, 4 from terminal sessions/g) || []).length, 1);
+});
+
+test('one-time credential rule line: one line, Change opens the mode control, dismissal is stored', async () => {
+  const calls = [];
+  const stored = {};
+  const P = loadPage({
+    API: { terminalsCredNoticeDismiss: async () => { calls.push('dismiss'); return { cred_notice: false }; } },
+    sessionStorage: { setItem: (k, v) => { stored[k] = v; }, getItem: () => null, removeItem() {} },
+    Sidebar: { navigate: (id) => calls.push(`nav:${id}`) },
+    window: { location: { search: '' }, Sidebar: { navigate() {} } },
+  });
+  assert.strictEqual(P._credNoticeHtml(null), '');
+  assert.strictEqual(P._credNoticeHtml({ cred_notice: false }), '');
+  const html = P._credNoticeHtml({ cred_notice: true });
+  const text = html.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+  assert.match(text, /^Credential rule is now on for keys and credentials in your home folder\. Change/);
+  assert.doesNotMatch(html, /—/);
+  const els = {};
+  const host = {
+    innerHTML: html,
+    querySelector(sel) { return els[sel] || (els[sel] = { onclick: null }); },
+  };
+  P._bindCredNotice(host);
+  els['[data-dr-cred-change]'].onclick({ preventDefault() {} });
+  assert.strictEqual(stored['sv-sessions-settings'], 'rungs');
+  assert.ok(calls.includes('nav:terminals'));
+  await els['[data-dr-cred-dismiss]'].onclick({ preventDefault() {} });
+  assert.ok(calls.includes('dismiss'));
+  assert.strictEqual(host.innerHTML, '');
 });

@@ -16,15 +16,16 @@ transition and one audit row. Nothing here logs request or hook values.
 
 from __future__ import annotations
 
-import asyncio
 import hashlib
 import json
 import logging
+import threading
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Any, Mapping, Optional
 
 from securevector.app.database.repositories.jit_access import HOLD_LIMIT_S
+from securevector.app.utils.loop_safe import LoopSafeLock
 from securevector.app.services import session_drift as drift
 
 logger = logging.getLogger(__name__)
@@ -34,9 +35,28 @@ TOOL_ID = "sv.response_rung"
 OBSERVE, FLAG, STEP_UP = 1, 2, 3
 RUNG_WORDS = {OBSERVE: "observe", FLAG: "flag", STEP_UP: "step-up"}
 
+MODE_OFF = "off"
 MODE_SHADOW = "shadow"
 MODE_ACTIVE = "active"
-MODES = (MODE_SHADOW, MODE_ACTIVE)
+MODES = (MODE_OFF, MODE_SHADOW, MODE_ACTIVE)
+
+# Only the last days of test mode decide whether a "Not needed" mark blocks
+# switching to On.
+UNINTENDED_WINDOW_DAYS = 7
+SETTINGS_CHANGED_NOTE = "Settings changed. Review before relying on holds."
+# What the credential then network rule does until a mode is chosen.
+CRED_DEFAULT_NOTE = "Until you choose: credential rule On for home credentials, Test for project .env files."
+
+
+def _mode_harnesses() -> dict:
+    """Every agent tool the app has a Guard plugin or a launcher for, with
+    its label. One list: the alert wording table, which names them all."""
+    from securevector.app.services.egress_alerts import HARNESS_WORDS
+
+    return dict(HARNESS_WORDS)
+
+
+MODE_HARNESSES = _mode_harnesses()
 
 SIG_DRIFT = "drift"
 SIG_CONFIG = "config"
@@ -203,21 +223,59 @@ def function_for(old: int, new: int, mode: str) -> str:
 # --- shadow progress ------------------------------------------------------------------
 
 
+def _plural(n: int, one: str, many: str) -> str:
+    return f"{n} {one if n == 1 else many}"
+
+
 def progress_of(mode_row: Mapping[str, Any], sessions: int, unintended: int, now: datetime) -> dict:
+    """Test-mode progress for one agent tool. ``unintended`` counts "Not
+    needed" marks in the last UNINTENDED_WINDOW_DAYS days only; ``blocking``
+    lists, in plain words, what still stops switching to On."""
     started = _parse(mode_row.get("shadow_started_at")) or now
     days = max(0, (now - started).days)
     complete = sessions >= SHADOW_MIN_SESSIONS and days >= SHADOW_MIN_DAYS and unintended == 0
     early = bool(mode_row.get("early_ended"))
+    mode = mode_row.get("mode") or MODE_SHADOW
+    blocking = []
+    if not (complete or early):
+        if unintended:
+            blocking.append(f"{_plural(unintended, 'hold', 'holds')} marked not needed "
+                            f"in the last {UNINTENDED_WINDOW_DAYS} days")
+        if sessions < SHADOW_MIN_SESSIONS:
+            blocking.append(f"{_plural(SHADOW_MIN_SESSIONS - sessions, 'more session', 'more sessions')} "
+                            "in test mode")
+        if days < SHADOW_MIN_DAYS:
+            blocking.append(f"{_plural(SHADOW_MIN_DAYS - days, 'more day', 'more days')} of test mode")
     return {
         "harness": mode_row.get("harness"),
-        "mode": mode_row.get("mode") or MODE_SHADOW,
+        "mode": mode,
         "sessions": sessions, "sessions_needed": SHADOW_MIN_SESSIONS,
         "days": days, "days_needed": SHADOW_MIN_DAYS,
         "unintended": unintended,
         "complete": complete, "early_ended": early,
         "can_activate": complete or early,
+        "blocking": blocking,
+        "note": SETTINGS_CHANGED_NOTE if mode_row.get("config_changed_at") and mode == MODE_ACTIVE else None,
         "stop_high": bool(mode_row.get("stop_high")),
+        # Until a mode is chosen the credential rule follows its own default.
+        "rule_default": None if mode_row.get("chosen_at") else CRED_DEFAULT_NOTE,
     }
+
+
+async def cred_notice(db) -> bool:
+    """The one-time upgrade line: raised by the upgrade, not dismissed, and
+    the credential rule's default still in force (no agent tool seen yet, or
+    one with no chosen mode). Read only."""
+    row = await db.fetch_one("SELECT dismissed_at FROM rung_notices WHERE id = 'cred_default'")
+    if not row or row["dismissed_at"]:
+        return False
+    rows = await db.fetch_all("SELECT chosen_at FROM rung_modes") or []
+    return not rows or any(not r["chosen_at"] for r in rows)
+
+
+async def dismiss_cred_notice(db) -> None:
+    await db.execute("UPDATE rung_notices SET dismissed_at = datetime('now') WHERE id = 'cred_default' "
+                     "AND dismissed_at IS NULL")
 
 
 class ModeError(ValueError):
@@ -225,8 +283,9 @@ class ModeError(ValueError):
 
 
 async def set_mode(db, harness: str, mode: str, now: Optional[datetime] = None) -> dict:
-    """Switch one harness. Back to shadow is always allowed; active needs a
-    completed shadow period or an explicit early end."""
+    """Switch one harness. Off and back to shadow are always allowed;
+    active needs a completed shadow period or an explicit early end.
+    Choosing a mode clears a settings-changed note."""
     from securevector.app.database.repositories.response_rungs import ResponseRungsRepository
 
     if mode not in MODES:
@@ -234,7 +293,8 @@ async def set_mode(db, harness: str, mode: str, now: Optional[datetime] = None) 
     now = now or datetime.now(timezone.utc)
     repo = ResponseRungsRepository(db)
     prog = await shadow_progress(db, harness, now)
-    if mode == MODE_ACTIVE and not prog["can_activate"]:
+    # Choosing On again while On (to clear a settings-changed note) is not a switch.
+    if mode == MODE_ACTIVE and prog["mode"] != MODE_ACTIVE and not prog["can_activate"]:
         raise ModeError("Test mode is not finished yet")
     old = prog["mode"]
     await repo.set_mode(harness, mode, _iso(now))
@@ -250,8 +310,24 @@ async def _peek_row(db, harness: str, now: datetime) -> dict:
     from securevector.app.database.repositories.response_rungs import ResponseRungsRepository
 
     row = await ResponseRungsRepository(db).mode_peek(harness)
-    if row is None or row.get("config_sig") != config_signature():
+    if row is None:
         return {"harness": harness, "mode": MODE_SHADOW, "shadow_started_at": _iso(now), "early_ended": 0}
+    if row.get("config_sig") != config_signature():
+        # What the next write makes of it: the clock restarts, the mode stays.
+        return {**row, "shadow_started_at": _iso(now), "early_ended": 0,
+                "config_changed_at": row.get("config_changed_at") or (
+                    _iso(now) if row.get("mode") == MODE_ACTIVE else None)}
+    return row
+
+
+async def _mode_row(db, harness: str, now: datetime) -> dict:
+    """The harness row (created on first sight). A scoring-settings change
+    under On is recorded once in the audit log; the mode is kept."""
+    from securevector.app.database.repositories.response_rungs import ResponseRungsRepository
+
+    row = await ResponseRungsRepository(db).mode_row(harness, _iso(now), config_signature())
+    if row.pop("_sig_changed", False) and row.get("mode") == MODE_ACTIVE:
+        await _audit(db, "rung.settings_changed", harness, None, f"harness={harness} mode={row.get('mode')}")
     return row
 
 
@@ -262,7 +338,7 @@ async def end_shadow_early(db, harness: str, now: Optional[datetime] = None) -> 
 
     now = now or datetime.now(timezone.utc)
     repo = ResponseRungsRepository(db)
-    await repo.mode_row(harness, _iso(now), config_signature())  # row and signature first
+    await _mode_row(db, harness, now)  # row and signature first
     await repo.set_early_end(harness, True, _iso(now))
     return await shadow_progress(db, harness, now)
 
@@ -275,9 +351,17 @@ async def shadow_progress(db, harness: str, now: Optional[datetime] = None, read
     if read_only:
         row = await _peek_row(db, harness, now)
     else:
-        row = await repo.mode_row(harness, _iso(now), config_signature())
-    sessions, unintended = await repo.shadow_counts(harness, row["shadow_started_at"])
-    return progress_of(row, sessions, unintended, now)
+        row = await _mode_row(db, harness, now)
+    sessions, unintended = await repo.shadow_counts(
+        harness, row["shadow_started_at"], bad_since=_iso(now - timedelta(days=UNINTENDED_WINDOW_DAYS)))
+    out = progress_of(row, sessions, unintended, now)
+    # Sequence-rule test events, app-launched and terminal sessions counted
+    # apart. Shown to the person; switching to On stays their action.
+    try:
+        out["test_events"] = await repo.test_event_counts(harness, row["shadow_started_at"] or "")
+    except Exception:  # noqa: BLE001 - no counts shown
+        out["test_events"] = {"app": 0, "terminal": 0}
+    return out
 
 
 async def shadow_would_have(db, harness: str, now: Optional[datetime] = None, read_only: bool = False) -> dict:
@@ -289,7 +373,7 @@ async def shadow_would_have(db, harness: str, now: Optional[datetime] = None, re
     if read_only:
         row = await _peek_row(db, harness, now)
     else:
-        row = await ResponseRungsRepository(db).mode_row(harness, _iso(now), config_signature())
+        row = await _mode_row(db, harness, now)
     rows = await ResponseRungsRepository(db).shadow_stepups(harness, row["shadow_started_at"])
     tally: dict = {}
     for r in rows:
@@ -347,19 +431,22 @@ async def gather(db, session_id: str, task: Mapping[str, Any], result, now: date
 # One evaluation per session at a time: the warm loop and the exit pass can
 # reach the same session together, and each reads, steps and writes its row.
 _SESSION_LOCKS: dict[str, list] = {}
+_SESSION_LOCKS_GUARD = threading.Lock()   # evaluations run on several threads
 
 
 async def _locked(session_id: str, fn, *args, **kwargs):
     """Run one read-step-write on a session's row, serialised per session."""
-    entry = _SESSION_LOCKS.setdefault(session_id, [asyncio.Lock(), 0])
-    entry[1] += 1
+    with _SESSION_LOCKS_GUARD:
+        entry = _SESSION_LOCKS.setdefault(session_id, [LoopSafeLock(), 0])
+        entry[1] += 1
     try:
         async with entry[0]:
             return await fn(*args, **kwargs)
     finally:
-        entry[1] -= 1
-        if entry[1] == 0:
-            _SESSION_LOCKS.pop(session_id, None)
+        with _SESSION_LOCKS_GUARD:
+            entry[1] -= 1
+            if entry[1] == 0 and _SESSION_LOCKS.get(session_id) is entry:
+                _SESSION_LOCKS.pop(session_id, None)
 
 
 async def evaluate(db, session_id: str, *args, **kwargs) -> Optional[dict]:
@@ -397,7 +484,7 @@ async def _evaluate(db, session_id: str, task: Optional[Mapping[str, Any]] = Non
     if prev_row is not None:
         mode = prev_row["mode"]   # a session keeps the mode it started under
     elif harness:
-        mode = (await repo.mode_row(harness, _iso(now), config_signature()))["mode"]
+        mode = (await _mode_row(db, harness, now))["mode"]
     else:
         mode = MODE_SHADOW
     prev = _state_of(prev_row)
@@ -450,6 +537,11 @@ async def set_feedback(db, session_id: str, feedback: Optional[str]) -> None:
     from securevector.app.database.repositories.response_rungs import ResponseRungsRepository
 
     await ResponseRungsRepository(db).set_feedback(session_id, feedback)
+    if feedback == FEEDBACK_NOT_NEEDED:
+        # "Not needed" also clears the session's sequence-rule arming.
+        from securevector.app.services import call_rules
+
+        await call_rules.clear_session(db, session_id)
 
 
 # --- task events ----------------------------------------------------------------------
@@ -503,6 +595,9 @@ async def _harness_event(db, harness: str, detail: str) -> None:
 
 RUNG_SOURCE = "rung"
 REQUESTS_PER_HOUR = 20
+# Pending call-bound action holds one session may keep; at the cap its oldest
+# one expires so a busy session cannot fill the shared queue for everyone.
+SESSION_PENDING_ACTION_HOLDS = 8
 
 # A step-up hold nobody decides is resolved as denied after this long. The
 # Guard already denied the call when the hold began (it never waits on the
@@ -848,9 +943,11 @@ def call_preview(tool_input: Any) -> Optional[str]:
 
 
 async def once_grant_for(db, session_id: Optional[str], runtime_kind: Optional[str], tool_name: Any,
-                         tool_input: Any) -> Optional[dict]:
+                         tool_input: Any, fingerprint: Optional[str] = None) -> Optional[dict]:
     """The unspent "Allow once" grant covering exactly this call in this
-    session ({id, request_id, held_by}), or None. Errors read as None."""
+    session ({id, request_id, held_by, origin}), or None. `fingerprint`
+    replaces the default call fingerprint (a terminal request's covers the
+    working folder too). Errors read as None."""
     from securevector.app.database.repositories.jit_access import JitAccessRepository
     from securevector.app.services.policy_check import tool_candidates
 
@@ -860,19 +957,23 @@ async def once_grant_for(db, session_id: Optional[str], runtime_kind: Optional[s
         cands = tool_candidates(tool_name)
         key = (cands[0] if cands else str(tool_name)).lower()
         return await JitAccessRepository(db).once_grant(
-            session_id, runtime_kind, key, call_fingerprint(key, tool_input))
+            session_id, runtime_kind, key, fingerprint or call_fingerprint(key, tool_input))
     except Exception:  # noqa: BLE001 - no grant, the hold stands
         logger.debug("allow-once lookup failed", exc_info=True)
         return None
 
 
 async def take_once(db, session_id: Optional[str], runtime_kind: Optional[str], tool_name: Any,
-                    tool_input: Any, *, verified: bool, fired=None, spend: bool = True) -> bool:
+                    tool_input: Any, *, verified: bool, fired=None, spend: bool = True,
+                    terminal_fingerprint: Optional[str] = None) -> bool:
     """True when an unspent "Allow once" grant covers exactly this call in
     this session and may be used now.
 
-    - Only a verified session binding (the launched task's own hook token)
-      can use one; any other caller never does.
+    - A verified session binding (the launched task's own hook token) uses
+      grants of app-launched requests only.
+    - An unverified session uses only a call-bound grant of a terminal
+      request, matched by `terminal_fingerprint` (which covers the working
+      folder). Standing grants never apply to it.
     - `fired`: the hold kinds that would hold this call right now. Every one
       of them must be among the kinds that filed the approved request, else
       the call is held as normal and the grant is left unspent.
@@ -882,9 +983,19 @@ async def take_once(db, session_id: Optional[str], runtime_kind: Optional[str], 
     Any error reads as no grant, so the call stays held."""
     from securevector.app.database.repositories.jit_access import JitAccessRepository
 
-    if not verified:
+    from securevector.app.database.repositories.jit_access import ORIGIN_TERMINAL
+
+    if verified:
+        grant = await once_grant_for(db, session_id, runtime_kind, tool_name, tool_input)
+        if grant and grant.get("origin") == ORIGIN_TERMINAL:
+            return False
+    elif terminal_fingerprint:
+        grant = await once_grant_for(db, session_id, runtime_kind, tool_name, tool_input,
+                                     fingerprint=terminal_fingerprint)
+        if grant and grant.get("origin") != ORIGIN_TERMINAL:
+            return False
+    else:
         return False
-    grant = await once_grant_for(db, session_id, runtime_kind, tool_name, tool_input)
     if not grant:
         return False
     if fired is not None:
@@ -912,7 +1023,7 @@ async def take_once(db, session_id: Optional[str], runtime_kind: Optional[str], 
 
 async def holds_now(db, tool_name: str, tool_input: Any, runtime_kind: Optional[str],
                     session_id: Optional[str], hosts=(), *, verified: bool,
-                    rung_check: bool, rule_check: bool) -> set:
+                    rung_check: bool, rule_check: bool, terminal: bool = False) -> set:
     """The hold kinds that would hold this call right now, written nowhere:
     the named call rules that fire (On mode, verified session) and the
     step-up check. Used to decide whether an "Allow once" still covers it."""
@@ -921,7 +1032,7 @@ async def holds_now(db, tool_name: str, tool_input: Any, runtime_kind: Optional[
     fired: set = set()
     if rule_check:
         fired |= set(await call_rules.held_rules(db, tool_name, runtime_kind, session_id,
-                                                 tool_input, verified=verified))
+                                                 tool_input, verified=verified, terminal=terminal))
     if rung_check and await check_call(db, tool_name, tool_input, runtime_kind, session_id,
                                        hosts, file=False):
         fired.add(HELD_STEP_UP)
@@ -953,35 +1064,92 @@ async def _join_request(db, dup: dict, fingerprint: Optional[str], held_by: Opti
 async def file_request(db, tool_id: str, function_name: Optional[str], runtime_kind: Optional[str],
                        session_id: str, justification: str = "Session at step-up",
                        call_fingerprint: Optional[str] = None, call_preview: Optional[str] = None,
-                       held_by: Optional[str] = None) -> Optional[dict]:
+                       held_by: Optional[str] = None, bind_call: bool = False,
+                       origin: Optional[str] = None) -> Optional[dict]:
     """File one rung approval request, deduped per tool, runtime and session.
     Past 20 in an hour for one session, new asks collapse into the pending
     request (None when there is none). `call_fingerprint` and `call_preview`
     are set by paths that hold the call with its arguments in hand; they
     bind the request to that one call for "Allow once". A joined retry with
-    other arguments unbinds it. `held_by` names the hold kinds that filed it."""
+    other arguments unbinds it. `held_by` names the hold kinds that filed it.
+    `origin="terminal"` (a session the app did not launch) files one
+    request per exact call from the terminal pool and its own limits."""
+    if _ineligible(tool_id) or not session_id:
+        return None
+    from securevector.app.database.repositories.jit_access import ORIGIN_TERMINAL
+
+    if origin == ORIGIN_TERMINAL:
+        from securevector.app.services import terminal_holds
+
+        return await terminal_holds.file_in_pool(
+            db, tool_id, function_name, runtime_kind, session_id, justification=justification,
+            call_fingerprint=call_fingerprint, call_preview=call_preview, held_by=held_by)
+    # Count and file as one step (evaluations run on several threads).
+    async with _FILE_LOCK:
+        return await _file_rung_request(db, tool_id, function_name, runtime_kind, session_id, justification,
+                                        call_fingerprint, call_preview, held_by, bind_call)
+
+
+_FILE_LOCK = LoopSafeLock()
+
+
+async def _file_rung_request(db, tool_id, function_name, runtime_kind, session_id, justification,
+                             call_fingerprint, call_preview, held_by, bind_call) -> Optional[dict]:
     from securevector.app.database.repositories.jit_access import JitAccessRepository
     from securevector.app.database.repositories.response_rungs import ResponseRungsRepository
 
-    if _ineligible(tool_id) or not session_id:
-        return None
     await expire_holds(db, session_id=session_id)
     repo = ResponseRungsRepository(db)
     jit = JitAccessRepository(db)
-    dup = await db.fetch_one(
-        "SELECT * FROM jit_access_requests WHERE status = 'pending' AND rule_source = 'rung' "
-        "AND tool_id = ? AND COALESCE(runtime_kind,'') = COALESCE(?,'') AND session_id = ?",
-        (tool_id, runtime_kind, session_id),
-    )
-    if dup:
-        return await _join_request(db, dict(dup), call_fingerprint, held_by)
+    if bind_call and call_fingerprint:
+        # One pending request per distinct call: a retry of the same call
+        # finds its own request; another call never unbinds it.
+        dup = await db.fetch_one(
+            "SELECT * FROM jit_access_requests WHERE status = 'pending' AND rule_source = 'rung' "
+            "AND tool_id = ? AND COALESCE(runtime_kind,'') = COALESCE(?,'') AND session_id = ? "
+            "AND call_fingerprint = ?",
+            (tool_id, runtime_kind, session_id, call_fingerprint),
+        )
+        if dup:
+            return dict(dup)
+    else:
+        dup = await db.fetch_one(
+            "SELECT * FROM jit_access_requests WHERE status = 'pending' AND rule_source = 'rung' "
+            "AND tool_id = ? AND COALESCE(runtime_kind,'') = COALESCE(?,'') AND session_id = ?",
+            (tool_id, runtime_kind, session_id),
+        )
+        if dup:
+            return await _join_request(db, dict(dup), call_fingerprint, held_by)
     if await repo.requests_in_last_hour(session_id) >= REQUESTS_PER_HOUR:
         return await repo.latest_pending(session_id)
+    if bind_call and held_by:
+        await _make_room_for_session(db, session_id)
     return await jit.create_request(tool_id=tool_id, rule_source=RUNG_SOURCE, function_name=function_name,
                                     runtime_kind=runtime_kind, session_id=session_id,
                                     justification=justification, call_fingerprint=call_fingerprint,
                                     call_preview=call_preview if call_fingerprint else None,
-                                    held_by=held_by)
+                                    held_by=held_by, per_call=bind_call)
+
+
+async def _make_room_for_session(db, session_id: str) -> None:
+    """Expire the session's oldest pending call-bound holds so it keeps at
+    most ``SESSION_PENDING_ACTION_HOLDS - 1`` before a new one is filed."""
+    try:
+        rows = await db.fetch_all(
+            "SELECT id FROM jit_access_requests WHERE status = 'pending' AND rule_source = 'rung' "
+            "AND session_id = ? AND call_fingerprint IS NOT NULL AND COALESCE(origin,'') != 'terminal' "
+            "ORDER BY requested_at, rowid LIMIT 500",
+            (session_id,),
+        ) or []
+    except Exception:  # noqa: BLE001 - no request table, nothing to expire
+        return
+    extra = len(rows) - (SESSION_PENDING_ACTION_HOLDS - 1)
+    for r in list(rows)[:max(0, extra)]:
+        await db.execute(
+            "UPDATE jit_access_requests SET status = 'expired', decided_at = CURRENT_TIMESTAMP, "
+            "decided_by = 'session_limit', deny_reason = ? WHERE id = ? AND status = 'pending'",
+            ("Replaced by a newer request from the same session.", dict(r)["id"]),
+        )
 
 
 async def expire_holds(db, now: Optional[datetime] = None, limit_s: int = HOLD_LIMIT_S,
@@ -1134,11 +1302,14 @@ async def close_pending_for_task(db, task: Optional[Mapping[str, Any]], *, reaso
     not_needed and one audit row each, so nothing can be approved for a
     session that no longer runs. Returns the count. Never raises."""
     try:
+        from securevector.app.services import call_rules
+
         task = task or {}
         sids = [s for s in [task.get("session_id"), *list(extra_session_ids or ())] if s]
         done = 0
         for sid in dict.fromkeys(sids):
             done += await _locked(sid, _close_pending, db, sid, task, reason)
+            await call_rules.clear_session(db, sid)   # the session ended: its arming ends too
         return done
     except Exception:  # noqa: BLE001 - closing is best effort, the exit path goes on
         logger.debug("closing pending approvals failed", exc_info=True)

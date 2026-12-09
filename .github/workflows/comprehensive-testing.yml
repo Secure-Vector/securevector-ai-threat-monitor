@@ -16,7 +16,11 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-24.04  # ubuntu-latest (26.04) has no Python 3.9 build
+    # The slowest leg (3.9) took 43 minutes on 6.2.0; a hang must not hold the runner for hours.
+    timeout-minutes: 60
     strategy:
+      # One version failing must not hide the result of the others.
+      fail-fast: false
       matrix:
         python-version: ["3.9", "3.10", "3.11", "3.12"]
 
@@ -61,7 +65,17 @@ jobs:
     
     - name: Run unit tests
       run: |
-        PYTHONPATH=src pytest tests/ -v --tb=short -m "not integration"
+        # A test still running after 180 s prints every thread's stack.
+        PYTHONPATH=src pytest tests/ -v --tb=short -m "not integration and not timing" -o faulthandler_timeout=180
+      env:
+        PYTHONPATH: src
+
+    - name: Run timing tests (reported, not blocking)
+      # Tests that depend on how fast the runner is (tests/conftest.py lists
+      # them). A shared runner fails them at random, so they do not gate.
+      continue-on-error: true
+      run: |
+        PYTHONPATH=src pytest tests/ --tb=short -m "timing and not integration" -o faulthandler_timeout=180
       env:
         PYTHONPATH: src
       # Integration tests (test_costs_budget.py) are excluded here.

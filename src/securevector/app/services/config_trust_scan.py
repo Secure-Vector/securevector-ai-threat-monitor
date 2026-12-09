@@ -12,6 +12,16 @@ Markdown text. It never starts, imports or evaluates anything it finds: no
 process, no dynamic import, no network, no database. Paths stay inside the
 process; what leaves this module for storage or display is a relative hint
 ("~/.claude/settings.json", ".mcp.json"), hashes, key names and counts.
+
+What is and is not covered (mod content hash):
+- Covered: every regular file in the mod folder except cache, log, state and
+  marker files; files the mod's config or scripts name are always covered.
+- Not covered: paths built from variables at run time.
+- Not covered: references written in config files that are not JSON.
+- Not covered: nested dependency folders (node_modules inside a package).
+- Not covered: package files beyond package.json and entry points.
+- Recorded by size only: dependency entry files over 1 MB.
+- Not covered: files outside the mod folder; links to them are flagged.
 """
 
 from __future__ import annotations
@@ -126,6 +136,9 @@ class Mod:
     permissions: List[str]
     manifest_hash: str
     tree_hash: Optional[str]
+    exec_hash: Optional[str] = None
+    exec_partial: bool = False
+    exec_external_links: int = 0
 
 
 @dataclass
@@ -979,6 +992,316 @@ def _mod_permissions(manifest: Any) -> List[str]:
     return []
 
 
+# Mod content hash: every regular file under the mod folder except a narrow
+# noise list. The stored value carries a version prefix so a value from an
+# earlier algorithm reads as "no baseline yet".
+EXEC_HASH_PREFIX = "v2:"
+MAX_TREE_BYTES = 64 * 1024 * 1024
+MAX_LIST_ENTRIES = 20000
+MAX_NODE_PACKAGES = 1000
+MAX_NODE_ENTRY_BYTES = 1024 * 1024
+MAX_REF_SOURCES = 200
+_NOISE_DIRS = frozenset({"cache", ".cache", "logs", "log", "tmp", "temp", "state", "__pycache__",
+                         ".pytest_cache", ".git", ".in_use"})
+# Markers harnesses write into a plugin folder at install time or once per session.
+_NOISE_NAMES = frozenset({".ds_store", "thumbs.db", ".codex-remote-plugin-install.json"})
+MAX_PID_MARKER_BYTES = 4096
+MAX_SCRIPT_SCAN_BYTES = 64 * 1024
+MAX_SCRIPT_SCANS = 200
+_HANDLER_DIRS = ("hooks", "commands", "agents", "skills", "bin", "scripts")
+_NOISE_SUFFIXES = (".log", ".pid", ".lock", ".pyc", ".pyo", ".swp", ".swo")
+_COMPILED_SUFFIXES = (".pyc", ".pyo")
+_PACKAGE_LOCKS = frozenset({"package-lock.json", "yarn.lock", "pnpm-lock.yaml", "uv.lock", "poetry.lock",
+                            "cargo.lock"})
+_RUNNABLE_SUFFIXES = (".sh", ".bash", ".zsh", ".fish", ".js", ".mjs", ".cjs", ".ts", ".py", ".rb", ".pl",
+                      ".ps1", ".cmd", ".bat", ".node", ".so", ".dylib", ".dll", ".exe", ".wasm")
+_DEFINITION_DIRS = ("commands", "agents", "skills")
+_DEFINITION_SUFFIXES = (".md", ".json", ".yaml", ".yml", ".toml", ".txt")
+# Variables the harnesses expand to a plugin's own folder.
+_ROOT_VARS = ("CLAUDE_PLUGIN_ROOT", "COPILOT_PLUGIN_ROOT", "PLUGIN_ROOT", "extensionPath")
+_REF_SPLIT = re.compile(r"[\s\"'`=;,:()<>|&]+")
+
+
+def _json_strings(node: Any, out: List[str], depth: int = 0) -> None:
+    if depth > 12 or len(out) > 2000:
+        return
+    if isinstance(node, str):
+        out.append(node)
+    elif isinstance(node, dict):
+        for v in node.values():
+            _json_strings(v, out, depth + 1)
+    elif isinstance(node, list):
+        for v in node:
+            _json_strings(v, out, depth + 1)
+
+
+def _listdir(path: Path) -> List[str]:
+    try:
+        return sorted(os.listdir(path))
+    except OSError:
+        return []
+
+
+def _path_refs(strings: Iterable[str], rel_dir: str = "") -> set:
+    """Mod-relative paths named in config strings: split on whitespace, quotes
+    and '=', plugin-root variables expanded to the mod folder. Plain relative
+    tokens resolve against `rel_dir` (a folder inside the mod). Absolute paths
+    and anything that climbs out of the folder are dropped."""
+    refs = set()
+    for text in strings:
+        if not isinstance(text, str):
+            continue
+        for var in _ROOT_VARS:
+            text = text.replace("${" + var + "}", "\0").replace("$" + var, "\0").replace("%" + var + "%", "\0")
+        for tok in _REF_SPLIT.split(text.replace("\\", "/")):
+            if not tok or len(tok) > 300 or tok.startswith(("/", "~", "$")):
+                continue
+            if tok.startswith("\0"):
+                tok = "." + tok[1:]
+            elif rel_dir:
+                tok = f"{rel_dir}/{tok}"
+            tok = tok.replace("\0", ".")
+            norm = os.path.normpath(tok).replace(os.sep, "/")
+            if norm in (".", "..") or norm.startswith("../") or os.path.isabs(norm):
+                continue
+            refs.add(norm)
+    return refs
+
+
+def _is_noise(rel: str, runnable: bool, size: int = 0) -> bool:
+    """Path-pattern noise. The caller has already ruled out referenced files."""
+    parts = rel.lower().split("/")
+    name = parts[-1]
+    if name.endswith(_COMPILED_SUFFIXES):
+        return True
+    if runnable:
+        return False
+    if name in _PACKAGE_LOCKS:
+        return False
+    # A small all-digit file directly inside a dot-folder is a process marker.
+    if name.isdigit() and len(parts) > 1 and parts[-2].startswith(".") and size < MAX_PID_MARKER_BYTES:
+        return True
+    return (bool(_NOISE_DIRS.intersection(parts[:-1])) or name in _NOISE_NAMES or name.endswith(_NOISE_SUFFIXES)
+            or name.endswith("~") or name.startswith(".#") or (len(name) > 1 and name[0] == name[-1] == "#"))
+
+
+@dataclass
+class _ExecInfo:
+    hash: str
+    partial: bool
+    external_links: int
+
+
+def _exec_info(reader: "_Reader", root: Path, manifest: Any) -> Optional[_ExecInfo]:
+    """Content hash of a mod folder: every regular file except noise, symlinks
+    as (path, target text) plus in-folder target content, and for node_modules
+    each package's package.json and entry files. Files the mod's config names
+    are hashed first, so a capped walk still covers them."""
+    try:
+        rst = os.lstat(root)
+    except OSError:
+        return None
+    if not stat.S_ISDIR(rst.st_mode):
+        return None
+    base = os.path.realpath(root)
+    partial = False
+    listing: Dict[str, os.stat_result] = {}
+    node_dirs: List[str] = []
+    git_dirs: List[str] = []
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        dirnames.sort()
+        rel_dir = Path(dirpath).relative_to(root).as_posix()
+        keep = []
+        for name in dirnames + sorted(filenames):
+            rel = name if rel_dir == "." else f"{rel_dir}/{name}"
+            try:
+                st = os.lstat(os.path.join(dirpath, name))
+            except OSError:
+                continue
+            if stat.S_ISDIR(st.st_mode):
+                if name == ".git":
+                    git_dirs.append(rel)
+                elif name == "node_modules":
+                    node_dirs.append(rel)
+                else:
+                    keep.append(name)
+                continue
+            if len(listing) >= MAX_LIST_ENTRIES:
+                partial = True
+                break
+            listing[rel] = st
+        dirnames[:] = sorted(keep)
+        if partial:
+            break
+
+    def inside(p: str) -> bool:
+        try:
+            return os.path.commonpath([base, p]) == base
+        except ValueError:
+            return False
+
+    strings: List[str] = []
+    _json_strings(manifest, strings)
+    first_refs = _path_refs(strings)
+    sources = sorted(r for r in listing if r == "hooks/hooks.json" or r.split("/")[-1] == ".mcp.json"
+                     or (r in first_refs and r.endswith(".json")))
+    sources += sorted(r for r in listing if r.split("/")[0] in _DEFINITION_DIRS
+                      and r.lower().endswith(_DEFINITION_SUFFIXES) and r not in sources)
+    for rel in sources[:MAX_REF_SOURCES]:
+        if rel.endswith(".json"):
+            _json_strings(reader.json(root / rel), strings)
+        else:
+            text = reader.text(root / rel)
+            if text is not None:
+                strings.append(text)
+    referenced = _path_refs(strings)
+    # One level of indirection: paths named inside referenced files and handler-folder files.
+    scans = sorted(r for r in listing if r in referenced or r.split("/")[0] in _HANDLER_DIRS)
+    for rel in scans[:MAX_SCRIPT_SCANS]:
+        text = _head_text(root / rel, MAX_SCRIPT_SCAN_BYTES)
+        if text:
+            referenced |= _path_refs([text]) | _path_refs([text], os.path.dirname(rel))
+    # A mod's own git config and git hooks run on git commands in that folder.
+    for g in git_dirs:
+        referenced.add(f"{g}/config")
+        for dirpath, dirnames, filenames in os.walk(root / g / "hooks", followlinks=False):
+            dirnames.sort()
+            rel_dir = Path(dirpath).relative_to(root).as_posix()
+            referenced.update(f"{rel_dir}/{n}" for n in sorted(filenames)[:MAX_DIR_FILES])
+    # Named files the walk did not list (a pruned folder, past the listing cap).
+    for rel in sorted(referenced - set(listing)):
+        parent = os.path.realpath(os.path.dirname(os.path.join(base, rel)))
+        if not inside(parent) or rel.split("/")[0] == "node_modules":
+            continue
+        try:
+            st = os.lstat(os.path.join(parent, os.path.basename(rel)))
+        except OSError:
+            continue
+        if not stat.S_ISDIR(st.st_mode):
+            listing[rel] = st
+
+    external = 0
+    entries: Dict[str, List[Any]] = {}
+
+    def link_entry(rel: str) -> List[Any]:
+        nonlocal external
+        path = root / rel
+        try:
+            target = os.readlink(path)
+        except OSError:
+            target = ""
+        real = os.path.realpath(path)
+        content = None
+        if not inside(real):
+            external += 1
+        elif os.path.isfile(real):
+            content = reader.file_hash(Path(real))
+        return [rel, "l", target, content]
+
+    groups: List[Tuple[int, str]] = []
+    for rel, st in listing.items():
+        runnable = rel.lower().endswith(_RUNNABLE_SUFFIXES) or bool(st.st_mode & 0o111)
+        if rel in referenced:
+            groups.append((0, rel))
+        elif _is_noise(rel, runnable, st.st_size):
+            continue
+        else:
+            groups.append((1 if runnable else 2, rel))
+    count, total = 0, 0
+    for _g, rel in sorted(groups):
+        st = listing[rel]
+        if count >= MAX_DIR_FILES or total + (st.st_size if stat.S_ISREG(st.st_mode) else 0) > MAX_TREE_BYTES:
+            partial = True
+            break
+        if stat.S_ISLNK(st.st_mode):
+            entries[rel] = link_entry(rel)
+        elif stat.S_ISREG(st.st_mode):
+            total += st.st_size
+            entries[rel] = [rel, "f", st.st_size, reader.file_hash(root / rel), 1 if st.st_mode & 0o111 else 0]
+        else:
+            continue
+        count += 1
+
+    # node_modules: each package's package.json and the files it names as entry points.
+    packages = 0
+    for nm in node_dirs:
+        names: List[str] = []
+        for name in _listdir(root / nm):
+            if name.startswith("."):
+                continue
+            if name.startswith("@"):
+                names += [f"{name}/{sub}" for sub in _listdir(root / nm / name) if not sub.startswith(".")]
+            else:
+                names.append(name)
+        for pkg in sorted(names):
+            if packages >= MAX_NODE_PACKAGES:
+                partial = True
+                break
+            packages += 1
+            prel = f"{nm}/{pkg}"
+            ppath = root / prel
+            if os.path.islink(ppath):
+                entries[prel] = link_entry(prel)
+            real_pkg = os.path.realpath(ppath)
+            if not inside(real_pkg) or not os.path.isdir(real_pkg):
+                continue
+            pj = reader.json(ppath / "package.json") if os.path.lexists(ppath / "package.json") else None
+            targets = {"package.json"}
+            if pj is None:
+                targets.add("index.js")  # what Node loads for a package without a manifest
+            elif isinstance(pj, dict):
+                names_in: List[str] = []
+                for k in ("main", "bin", "exports"):
+                    _json_strings(pj.get(k), names_in)
+                if not isinstance(pj.get("main"), str):
+                    names_in.append("index.js")
+                targets |= {t for t in _path_refs(names_in[:50])}
+            for t in sorted(targets):
+                trel = f"{prel}/{t}"
+                tpath = Path(real_pkg) / t
+                try:
+                    tst = os.lstat(tpath)
+                except OSError:
+                    continue
+                if stat.S_ISLNK(tst.st_mode):
+                    entries[trel] = link_entry(trel)
+                elif stat.S_ISREG(tst.st_mode):
+                    reader._note(tpath)
+                    h = reader.file_hash(tpath) if tst.st_size <= MAX_NODE_ENTRY_BYTES else None
+                    entries[trel] = [trel, "f", tst.st_size, h, 1 if tst.st_mode & 0o111 else 0]
+        if partial:
+            break
+    return _ExecInfo(EXEC_HASH_PREFIX + hash_canonical([entries[k] for k in sorted(entries)]), partial, external)
+
+
+def _head_text(path: Path, cap: int) -> Optional[str]:
+    """The first `cap` bytes of a regular file, never through a symlink."""
+    try:
+        fd = os.open(path, os.O_RDONLY | _O_NOFOLLOW)
+    except OSError:
+        return None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return None
+        return os.read(fd, cap).decode("utf-8", "replace")
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+
+
+def _exec_hash(reader: "_Reader", root: Path, manifest: Any) -> Optional[str]:
+    info = _exec_info(reader, root, manifest)
+    return info.hash if info else None
+
+
+def _mod_exec_fields(reader: "_Reader", root: Path, manifest: Any) -> Dict[str, Any]:
+    info = _exec_info(reader, root, manifest)
+    if info is None:
+        return {"exec_hash": None}
+    return {"exec_hash": info.hash, "exec_partial": info.partial, "exec_external_links": info.external_links}
+
+
 def scan_mods(reader: _Reader, settings_by_scope: Dict[str, Any]) -> Tuple[List[Mod], Dict[str, bool]]:
     """Inventory of Claude Code mods from installed_plugins.json, the plugin
     cache and dev-mods/. Manifests are parsed as data; nothing is loaded."""
@@ -1017,6 +1340,7 @@ def scan_mods(reader: _Reader, settings_by_scope: Dict[str, Any]) -> Tuple[List[
             permissions=_mod_permissions(manifest),
             manifest_hash=hash_canonical(canonical(manifest)) if manifest is not None else hash_canonical(canonical(rec)),
             tree_hash=hash_canonical(list(reader.tree(install) or ())) if root_ok else None,
+            **(_mod_exec_fields(reader, install, manifest) if root_ok else {}),
         ))
     for d in reader.subdirs(ch / "dev-mods"):
         if OWN_MARKER in d.name.lower():
@@ -1028,6 +1352,7 @@ def scan_mods(reader: _Reader, settings_by_scope: Dict[str, Any]) -> Tuple[List[
             enabled_scopes=sorted(enabled.get(key, [])), handlers=_mod_handlers(reader, d, manifest),
             permissions=_mod_permissions(manifest),
             manifest_hash=hash_canonical(canonical(manifest)), tree_hash=hash_canonical(list(reader.tree(d) or ())),
+            **_mod_exec_fields(reader, d, manifest),
         ))
     posture = {flag: any(bool((s or {}).get(flag)) for s in settings_by_scope.values() if isinstance(s, dict))
                for flag in MOD_POSTURE_FLAGS}
@@ -1140,6 +1465,11 @@ def scan_scope(harness: str, workspace: Optional[str] = None) -> ScopeScan:
         if s.partial:
             scan.risks.append(Risk("other", "amber", f"{s.path_hint} is too large to fully check: only the first "
                                    f"{MAX_DIR_FILES} files were hashed."))
+    for m in scan.mods:
+        if m.exec_partial:
+            scan.risks.append(Risk("plugins", "amber", f"Mod {m.name} is too large to check in full."))
+        if m.exec_external_links:
+            scan.risks.append(Risk("plugins", "amber", f"Mod {m.name} links to files outside its folder. Those files are not checked."))
     scan.setup_hash = _setup_hash(scan)
     scan.stat_sig = reader.sig
     return scan

@@ -185,6 +185,19 @@ def get_server_defaults() -> tuple[str, int]:
     return str(host), port
 
 
+def choose_proxy_port(cli_port: Optional[int], config_port: Optional[int], app_port: int) -> int:
+    """The LLM proxy's port. A port the person chose wins: the --proxy-port
+    flag, or a svconfig.yml value other than the written default. Otherwise
+    the app port + 1, so an app started on another --port does not put its
+    proxy on the default 8742 by accident (a svconfig.yml written with the
+    default value, as 6.2.0 did, is not a choice)."""
+    if cli_port is not None:
+        return int(cli_port)
+    if config_port is not None and int(config_port) != DEFAULT_PROXY_PORT:
+        return int(config_port)
+    return int(app_port) + 1
+
+
 def get_proxy_defaults() -> tuple[str, Optional[int]]:
     """
     Return (host, port) from svconfig.yml proxy section.

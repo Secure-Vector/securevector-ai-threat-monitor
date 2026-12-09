@@ -1086,3 +1086,45 @@ def test_source_checkout_registers_its_own_path(monkeypatch):
     assert m._env("claude-code")["PYTHONPATH"] == "/checkout/src"
     monkeypatch.setattr(m, "_source_root", lambda: None)
     assert "PYTHONPATH" not in m._env("claude-code")
+
+
+# --- default protection: action rules ------------------------------------------------
+
+
+class TestActionRules:
+    """check_policy gives the same answer the Guard's evaluate path gives."""
+
+    @pytest.mark.asyncio
+    async def test_key_read_is_denied(self, world):
+        out = await _check(world, "Bash", {"command": "cat ~/.ssh/id_rsa"})
+        assert out["decision"] == policy_check.DENY
+        out = await _check(world, "Read", {"file_path": "~/.ssh/id_ed25519"})
+        assert out["decision"] == policy_check.DENY
+
+    @pytest.mark.asyncio
+    async def test_hold_needs_approval_for_a_verified_session(self, world):
+        out = await _check(world, "Bash", {"command": "rm -rf /opt/app"})
+        assert out["decision"] == policy_check.NEEDS_APPROVAL
+        # Asking files nothing.
+        assert not await world.db.fetch_all(
+            "SELECT id FROM jit_access_requests WHERE status = 'pending'")
+
+    @pytest.mark.asyncio
+    async def test_hold_is_denied_for_an_unverified_session(self, world):
+        out = await _check(world, "Bash", {"command": "rm -rf /opt/app"}, headers={})
+        assert out["decision"] == policy_check.DENY
+
+    @pytest.mark.asyncio
+    async def test_publish_needs_approval(self, world):
+        out = await _check(world, "Bash", {"command": "npm publish --access public"})
+        assert out["decision"] == policy_check.NEEDS_APPROVAL
+
+    @pytest.mark.asyncio
+    async def test_setting_off(self, world):
+        from securevector.app.database.migrations import ensure_action_protection_column
+        from securevector.app.database.repositories.settings import SettingsRepository
+
+        await ensure_action_protection_column(world.db)
+        await SettingsRepository(world.db).update(action_protection_enabled=False)
+        out = await _check(world, "Bash", {"command": "rm -rf /opt/app"})
+        assert out["decision"] == policy_check.ALLOW

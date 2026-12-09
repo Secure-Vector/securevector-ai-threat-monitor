@@ -27,7 +27,8 @@ import socket
 from typing import Any, Literal, Optional
 from urllib.parse import urlparse, urlunparse
 
-from fastapi import APIRouter, HTTPException, Header, Request
+from fastapi import APIRouter, HTTPException, Header, Request, Depends
+from securevector.app.server.routes._person import person_token
 
 from securevector.app.services import decisions
 from pydantic import BaseModel, Field, field_validator
@@ -574,7 +575,7 @@ class ForwarderTestConfig(BaseModel):
     redaction_level: RedactionLevel = "minimal"
 
 
-@router.post("/siem-forwarders/test-config")
+@router.post("/siem-forwarders/test-config", dependencies=[Depends(person_token)])
 async def test_forwarder_config(req: ForwarderTestConfig) -> dict[str, Any]:
     """Fire one synthetic OCSF event at a destination config without
     saving it — used by the Add/Edit modal's "Test connection" button

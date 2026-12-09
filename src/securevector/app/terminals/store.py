@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import hashlib
 import re
 import sqlite3
@@ -10,6 +9,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
 from securevector.app.database.connection import DatabaseConnection
+from securevector.app.utils.loop_safe import LoopSafeLock
 
 RUNNING = ("starting", "working", "blocked", "idle")
 
@@ -211,7 +211,7 @@ class TerminalStore:
         # TerminalStore is constructed from sync code before an event loop
         # exists. Asyncio's cooperative single-thread model makes the
         # check + assign in add_event race-free without a sync primitive.
-        self._lock: Optional[asyncio.Lock] = None
+        self._lock: Optional[LoopSafeLock] = None
 
     # -- tasks -------------------------------------------------------------
 
@@ -546,6 +546,21 @@ class TerminalStore:
             (state, dirty, commits, task["worktree_branch"]),
         )
 
+    async def set_worktree_counts(self, task_id: str, *, dirty: Optional[int], commits: Optional[int]) -> None:
+        """Counts only, for every row sharing this task's worktree. The state
+        is left as it is: a count refresh that overlaps the exit check must
+        not write back the state it read before that check ran. A row with
+        no state yet is marked kept, as a refresh always did."""
+        task = await self.get_task(task_id)
+        if task is None or not task.get("worktree_branch"):
+            return
+        await self.db.execute(
+            "UPDATE terminal_tasks SET worktree_dirty = ?, worktree_commits = ?, "
+            "worktree_state = COALESCE(NULLIF(worktree_state, ''), 'kept') "
+            "WHERE worktree_branch = ? AND run_dir IS NOT NULL",
+            (dirty, commits, task["worktree_branch"]),
+        )
+
     async def set_run_dir(self, task_id: str, run_dir: str) -> None:
         """A delegated child running in its parent's worktree: run_dir only,
         no branch or state, so the child never owns that worktree."""
@@ -669,7 +684,7 @@ class TerminalStore:
         self, task_id: str, *, kind: str, origin: str, detail: Optional[str] = None
     ) -> int:
         if self._lock is None:
-            self._lock = asyncio.Lock()
+            self._lock = LoopSafeLock()
         async with self._lock:
             async with self.db.transaction() as conn:
                 cur = await conn.execute(

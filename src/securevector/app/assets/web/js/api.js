@@ -776,7 +776,7 @@ const API = {
         try {
             return await call();
         } catch (e) {
-            if (!/Could not confirm who asked/i.test(String(e && e.message))) throw e;
+            if (!/Could not confirm who (asked|is asking)/i.test(String(e && e.message))) throw e;
             await new Promise((resolve) => setTimeout(resolve, 1000));
             return call();
         }
@@ -789,6 +789,14 @@ const API = {
 
     async getJitGrants() {
         return this.request('/api/jit/grants').catch(() => ({ items: [], active: [] }));
+    },
+
+    /** Short reference for a request, the same one the confirmation on this
+     *  computer names (jit_access.request_ref). */
+    jitRef(id) {
+        let raw = String(id || '');
+        if (raw.startsWith('jitreq_')) raw = raw.slice('jitreq_'.length);
+        return raw.replace(/[^A-Za-z0-9]/g, '').slice(0, 6).toUpperCase();
     },
 
     async approveJitRequest(id, duration) {
@@ -1437,6 +1445,9 @@ const API = {
     },
     // "High: stop the session and alert": on needs the UI token only; off
     // is a decision the app asks the person to confirm.
+    async terminalsCredNoticeDismiss() {
+        return this._terminalsUiWrite('/api/terminals/rungs/notice/dismiss', {});
+    },
     async terminalsStopSwitch(harness, on) {
         return this._terminalsUiWrite(`/api/terminals/rungs/stop/${encodeURIComponent(harness)}`, { on: !!on });
     },
@@ -1546,8 +1557,21 @@ API.PERSON_WRITE_PATHS = [
     /^\/api\/settings\/cloud\/(credentials|mode)$/,
     /^\/api\/v1\/cloud-forwarding$/,
     /^\/api\/siem-forwarders(\/[^/]+)?(\/reset-breaker)?$/,
-    /^\/api\/proxy\/(stop|revert)$/,
+    /^\/api\/proxy\/(start|stop|revert)$/,
     /^\/api\/terminals\/config-trust\/pins(\/batch)?$/,
+    /^\/api\/terminals\/config-trust\/probe$/,
+    /^\/api\/hooks\/([^/]+\/)?(install|uninstall)$/,
+    /^\/api\/hooks\/update-plugins$/,
+    /^\/api\/settings\/cloud\/trial\/(start|poll)$/,
+    /^\/api\/system\/device-id\/reset$/,
+    /^\/api\/v1\/policy-sync\/refresh$/,
+    /^\/api\/rules\/sync-from-cloud$/,
+    /^\/api\/costs\/pricing(\/sync|\/[^/]+\/[^/]+)$/,
+    /^\/api\/cost-optimizer\/(prefs|report)$/,
+    /^\/api\/skill-scans\/(install|history\/[^/]+)$/,
+    /^\/api\/instant-audit\/report$/,
+    /^\/api\/siem-forwarders\/test-config$/,
+    /^\/api\/feedback\/marks(\/[^/]+\/[^/]+)?$/,
 ];
 API.needsPerson = function (input, init) {
     const method = String((init && init.method) || 'GET').toUpperCase();
@@ -1581,7 +1605,7 @@ API.needsPerson = function (input, init) {
             API._jitToken = null;
             res = await send();
         }
-        if (res.status === 503 && /Could not confirm who asked/i.test(await detailOf(res))) {
+        if (res.status === 503 && /Could not confirm who (asked|is asking)/i.test(await detailOf(res))) {
             await new Promise((resolve) => setTimeout(resolve, 1000));
             res = await send();
         }
@@ -1662,7 +1686,11 @@ API._awaitConfirmation = function (info, ui) {
     });
 };
 API.confirmPrompt = function (info) {
-    if (info && info.method === 'code') return 'Enter the code shown on your computer';
+    if (info && info.method === 'code') {
+        if (info.code_where === 'window') return 'Enter the code shown in the app window';
+        if (info.code_where === 'notification') return 'Enter the code shown in the notification';
+        return 'Enter the code shown on your computer';
+    }
     const nav = (typeof navigator !== 'undefined' && navigator) || {};
     const mac = /Mac/i.test(String(nav.platform || nav.userAgent || ''));
     return mac ? 'Confirm on your Mac\u2026' : 'Confirm on your computer\u2026';

@@ -18,22 +18,42 @@ from typing import Tuple, List, Optional, Callable
 # Secret patterns to detect and redact
 # Tuple shape: (regex, replacement, (pattern_id, secret_type))
 SECRET_PATTERNS = [
-    # Stripe keys
-    (r'(sk_(?:test|live)_)[a-zA-Z0-9]{20,}', r'\1****', ('stripe-secret', 'Stripe secret key')),
-    (r'(rk_(?:test|live)_)[a-zA-Z0-9]{20,}', r'\1****', ('stripe-restricted', 'Stripe restricted key')),
-    (r'(pk_(?:test|live)_)[a-zA-Z0-9]{20,}', r'\1****', ('stripe-publishable', 'Stripe publishable key')),
-    # OpenAI keys
-    (r'(sk-)[a-zA-Z0-9]{32,}', r'\1****', ('openai-sk', 'OpenAI sk- key')),
-    # GitHub tokens
-    (r'(ghp_)[a-zA-Z0-9]{36}', r'\1****', ('github-pat-classic', 'GitHub PAT (classic)')),
-    (r'(gho_)[a-zA-Z0-9]{36}', r'\1****', ('github-oauth', 'GitHub OAuth token')),
-    (r'(github_pat_)[a-zA-Z0-9_]{22,}', r'\1****', ('github-pat-fine', 'GitHub PAT (fine-grained)')),
-    # Slack tokens
-    (r'(xox[baprs]-)[a-zA-Z0-9\-]{10,}', r'\1****', ('slack-token', 'Slack token')),
-    # AWS keys
-    (r'(AKIA)[A-Z0-9]{16}', r'\1****', ('aws-access-key', 'AWS access key')),
-    # JWT tokens (keep header, redact payload and signature)
-    (r'(eyJ[a-zA-Z0-9_-]{10,})\.[a-zA-Z0-9_-]+\.[a-zA-Z0-9_-]+', r'\1.[REDACTED].[REDACTED]', ('jwt', 'JWT')),
+    # --- Credential shapes. Ordered, case-sensitive, linear: every pattern is
+    # anchored on a literal prefix, a lookbehind that stops mid-word starts, and
+    # a greedy class with no trailing assertion (no nested quantifiers). ---
+    (r'(?-i:(?<![A-Za-z0-9])(sk-ant-)[A-Za-z0-9_-]{16,})', r'\1****', ('anthropic-key', 'Anthropic key')),
+    (r'(?-i:(?<![A-Za-z0-9])(sk-(?:proj|svcacct|admin)-)[A-Za-z0-9_-]{16,})', r'\1****', ('openai-prefixed', 'OpenAI project/service/admin key')),
+    (r'(?-i:(sk-)[A-Za-z0-9]{20,})', r'\1****', ('openai-sk', 'OpenAI sk- key')),
+    (r'(?-i:(?<![A-Za-z0-9])(sk_(?:test|live)_)[A-Za-z0-9]{16,})', r'\1****', ('stripe-secret', 'Stripe secret key')),
+    (r'(?-i:(?<![A-Za-z0-9])(rk_(?:test|live)_)[A-Za-z0-9]{16,})', r'\1****', ('stripe-restricted', 'Stripe restricted key')),
+    (r'(?-i:(?<![A-Za-z0-9])(pk_(?:test|live)_)[A-Za-z0-9]{20,})', r'\1****', ('stripe-publishable', 'Stripe publishable key')),
+    (r'(?-i:(?<![A-Za-z0-9])(whsec_)[A-Za-z0-9]{16,})', r'\1****', ('stripe-webhook', 'Stripe webhook secret')),
+    (r'(?-i:(?<![A-Za-z0-9])(ghp_)[A-Za-z0-9]{20,})', r'\1****', ('github-pat-classic', 'GitHub PAT (classic)')),
+    (r'(?-i:(?<![A-Za-z0-9])(gho_)[A-Za-z0-9]{20,})', r'\1****', ('github-oauth', 'GitHub OAuth token')),
+    (r'(?-i:(?<![A-Za-z0-9])(gh[usr]_)[A-Za-z0-9]{20,})', r'\1****', ('github-token', 'GitHub user/server/refresh token')),
+    (r'(?-i:(?<![A-Za-z0-9])(github_pat_)[A-Za-z0-9_]{22,})', r'\1****', ('github-pat-fine', 'GitHub PAT (fine-grained)')),
+    (r'(?-i:(?<![A-Za-z0-9])(glpat-)[A-Za-z0-9_-]{20,})', r'\1****', ('gitlab-pat', 'GitLab PAT')),
+    (r'(?-i:(?<![A-Za-z0-9])(xox[baprs]-)[A-Za-z0-9-]{10,})', r'\1****', ('slack-token', 'Slack token')),
+    (r'(?-i:(?<![A-Za-z0-9])(xapp-)[A-Za-z0-9-]{10,})', r'\1****', ('slack-app-token', 'Slack app token')),
+    (r'(?-i:(?<![A-Za-z0-9])(AKIA|ASIA)[A-Z0-9]{16})', r'\1****', ('aws-access-key', 'AWS access key')),
+    (r'((?:aws_secret_access_key)[\'"]?\s*[:=]\s*[\'"]?)[A-Za-z0-9/+=]{40}', r'\1[REDACTED]', ('aws-secret-key', 'AWS secret access key')),
+    (r'(?-i:(?<![A-Za-z0-9])(AIza)[0-9A-Za-z_-]{35})', r'\1****', ('google-api-key', 'Google API key')),
+    (r'(?-i:(?<![A-Za-z0-9])(ya29\.)[A-Za-z0-9_-]{20,})', r'\1****', ('google-oauth', 'Google OAuth token')),
+    (r'(?-i:(?<![A-Za-z0-9])(hf_)[A-Za-z0-9]{30,})', r'\1****', ('huggingface-token', 'Hugging Face token')),
+    (r'(?-i:(?<![A-Za-z0-9])(npm_)[A-Za-z0-9]{30,})', r'\1****', ('npm-token', 'npm token')),
+    (r'(?-i:(?<![A-Za-z0-9])(pypi-AgE)[A-Za-z0-9_-]{20,})', r'\1****', ('pypi-token', 'PyPI token')),
+    (r'(?-i:(?<![A-Za-z0-9])(SG\.)[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,})', r'\1****', ('sendgrid-key', 'SendGrid key')),
+    (r'(?-i:(?<![A-Za-z0-9])(SK)[0-9a-fA-F]{32}(?![A-Za-z0-9]))', r'\1****', ('twilio-key', 'Twilio API key')),
+    (r'(?-i:(?<![A-Za-z0-9])(do[por]_v1_)[a-f0-9]{32,})', r'\1****', ('digitalocean-token', 'DigitalOcean token')),
+    # JWT (keep header, redact payload and signature). The lookbehind keeps
+    # the start set to one per token, so dash-separated floods stay linear.
+    (r'(?<![A-Za-z0-9_-])(eyJ[a-zA-Z0-9_-]{10,})\.[a-zA-Z0-9_-]+\.[a-zA-Z0-9_-]+', r'\1.[REDACTED].[REDACTED]', ('jwt', 'JWT')),
+    # Authorization header values (Bearer / Basic / bare), quoted or not.
+    (r'(\b(?:proxy-)?authorization[\'"]?\s*[:=]\s*[\'"]?(?:(?:bearer|basic|token|digest)\s+)?)(?![\[*])[^\s"\',;}\]]{8,}',
+     r'\1[REDACTED]', ('authorization-header', 'Authorization header value')),
+    # URL userinfo password (keep scheme, user and host).
+    (r'(?<![a-z0-9+.-])([a-z][a-z0-9+.-]{1,20}://[^\s:/@"\'<>]{1,128}:)[^\s/@"\'<>]{1,256}(?=@)',
+     r'\1****', ('url-userinfo', 'URL userinfo password')),
     # Generic API key patterns
     (r'(api[_-]?key[:\s]*[\'"]?)[a-zA-Z0-9_\-]{20,}', r'\1[REDACTED]', ('generic-api-key', 'Generic api_key kv')),
     (r'(api[_-]?secret[:\s]*[\'"]?)[a-zA-Z0-9_\-]{20,}', r'\1[REDACTED]', ('generic-api-secret', 'Generic api_secret kv')),
@@ -44,9 +64,7 @@ SECRET_PATTERNS = [
     # actual word "password" / "passwd" / "pwd" followed by a separator and
     # a non-whitespace value of plausible length.
     #
-    (r'(password[:=]\s*)[^\s]{8,50}', r'\1[REDACTED]', ('password-kv', 'Password kv')),
-    (r'(passwd[:=]\s*)[^\s]{8,50}', r'\1[REDACTED]', ('password-kv', 'Password kv')),
-    (r'(pwd[:=]\s*)[^\s]{8,50}', r'\1[REDACTED]', ('password-kv', 'Password kv')),
+    (r'((?:password|passwd|pwd)[\'"]?\s*[:=]\s*[\'"]?)(?![\[*])[^\s"\',}\]&]{8,}', r'\1[REDACTED]', ('password-kv', 'Password kv')),
     # Column-delimited variant. Credentials are routinely pasted as aligned
     # table rows rather than `key: value` (CLI output, docs, admin consoles):
     #   │ Temp password │ Hunter2!Hunter2 │
@@ -103,6 +121,10 @@ SECRET_PATTERNS = [
         r'\1****',
         ('env-assignment', 'Environment-style secret assignment'),
     ),
+    (r'((?:secret|token|api[_-]?key|apikey)[\'"]?\s*=\s*[\'"]?)(?![\[*])[^\s"\',}\]&]{8,}', r'\1[REDACTED]', ('generic-kv', 'Generic secret/token/api_key kv')),
+    # The colon form needs a digit or symbol in the value so prose such as
+    # `TOKEN: description here` stays readable.
+    (r'((?:secret|token|api[_-]?key|apikey)[\'"]?\s*:\s*[\'"]?)(?![\[*])(?=[^\s"\',}\]&]*[^A-Za-z\s"\',}\]&])[^\s"\',}\]&]{8,}', r'\1[REDACTED]', ('generic-kv', 'Generic secret/token/api_key kv')),
 ]
 
 
@@ -127,7 +149,7 @@ INCOMING_ONLY_PATTERNS = [
     # (PUBLIC KEY envelopes are not secrets and stay verbatim).
     (
         r'(-----BEGIN\s+(?:RSA|DSA|EC|OPENSSH|ENCRYPTED|PGP)?\s*PRIVATE\s+KEY(?:\s+BLOCK)?-----)'
-        r'[\s\S]*?'
+        r'(?:[^-]|-(?!----)){0,16384}?'
         r'(-----END\s+(?:RSA|DSA|EC|OPENSSH|ENCRYPTED|PGP)?\s*PRIVATE\s+KEY(?:\s+BLOCK)?-----)',
         r'\1\n[REDACTED-PRIVATE-KEY]\n\2',
         ('pem-private-key', 'PEM private key'),

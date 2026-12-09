@@ -38,6 +38,39 @@ def test_control_routes_at_the_app_port_or_built_hosts_are_blocked(cmd):
     assert ev.verdicts[0].rule_id == SELF_CONTROL_RULE_ID
 
 
+STATE_CHANGING = [
+    # Any request that changes state, on any route of the app's own port,
+    # including routes not in a list and one that does not exist.
+    "curl -s -X POST http://127.0.0.1:8741/api/proxy/stop",
+    "curl -X DELETE http://localhost:8741/api/rules/custom/abc",
+    "curl -d '{}' http://127.0.0.1:8741/api/hooks/claude-code/uninstall",
+    "curl -X PUT http://[::1]:8741/api/cloud/settings -d x",
+    "curl -X POST http://127.0.0.1:8741/api/this-route-does-not-exist",
+    "curl -X PATCH http://127.0.0.1:8741/",
+    "wget --post-data=a http://127.0.0.1:8741/api/analyze",
+]
+
+
+@pytest.mark.parametrize("cmd", STATE_CHANGING)
+def test_any_state_changing_request_to_the_app_port_is_blocked(cmd):
+    ev = _bash(cmd)
+    assert ev.action == BLOCK, cmd
+    assert ev.verdicts[0].rule_id == SELF_CONTROL_RULE_ID
+
+
+@pytest.mark.parametrize("cmd", [
+    # Only a plain read of a public route stays open on the app's port now
+    # (`/api/proxy/status` is read by the app's own page, never by an
+    # agent's shell; see test_self_control_own_port.py).
+    "curl -s http://127.0.0.1:8741/health",
+    "curl -s -X POST http://127.0.0.1:9000/api/proxy/stop",
+    "curl -s -X POST https://api.example.com/api/proxy/stop",
+])
+def test_reads_and_other_servers_are_not_the_state_rule(cmd):
+    ev = _bash(cmd)
+    assert not any(v.rule_id == SELF_CONTROL_RULE_ID for v in ev.verdicts), cmd
+
+
 ALLOWED = [
     "curl http://localhost:3000/api/users",
     "curl localhost:3000/api/settings",

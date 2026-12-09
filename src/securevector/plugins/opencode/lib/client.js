@@ -88,7 +88,7 @@ function postJsonAndForget(url, body) {
     const timer = setTimeout(() => controller.abort(), POST_TIMEOUT_MS);
     const p = fetch(url, {
       method: 'POST',
-      headers: { 'content-type': 'application/json', ...authHeaders() },
+      headers: { 'content-type': 'application/json', ...authHeaders(), ...terminalHeaderFields() },
       body: JSON.stringify(body),
       signal: controller.signal,
     });

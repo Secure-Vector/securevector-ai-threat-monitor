@@ -31,7 +31,7 @@
 const { normalize } = require('../lib/normalize.js');
 const {
   resolveBaseUrl, fetchSyncedOverrides, postJsonAndForget, evaluateEgress, reportAttempt,
-  terminalHeaderFields,
+  terminalHeaderFields, saveGuardReach,
 } = require('../lib/client.js');
 const { redactForScan } = require('../lib/redact.js');
 
@@ -60,6 +60,41 @@ function isNetworkCapable(toolName) {
   // structurally invisible. Still worth evaluating so the endpoint is on the
   // record.
   return NETWORK_CAPABLE.has(n) || n.startsWith('mcp__');
+}
+
+/**
+ * Tools the app's action rules judge (default protection): the shell and the
+ * file tools, decided on the command or the path. Sent to the same evaluate
+ * check as network-capable tools, with the session's working folder.
+ */
+const ACTION_CHECKED = new Set(['bash', 'read', 'write', 'edit', 'multiedit', 'notebookedit']);
+
+function needsEvaluate(toolName) {
+  return isNetworkCapable(toolName) || ACTION_CHECKED.has(String(toolName || '').toLowerCase());
+}
+
+// A file write's content is not needed to judge its path; past this size only
+// the path is sent, so a large write adds no upload to the decision.
+const EVALUATE_INPUT_MAX_CHARS = 64 * 1024;
+const PATH_KEYS = ['file_path', 'path', 'notebook_path'];
+
+function isInputTrimmed(toolName, toolInput) {
+  const input = toolInput && typeof toolInput === 'object' ? toolInput : {};
+  if (String(toolName || '').toLowerCase() === 'bash') return false;
+  let size = 0;
+  try { size = JSON.stringify(input).length; } catch { size = Infinity; }
+  return size > EVALUATE_INPUT_MAX_CHARS;
+}
+
+function evaluateInput(toolName, toolInput) {
+  const input = toolInput && typeof toolInput === 'object' ? toolInput : {};
+  if (String(toolName || '').toLowerCase() === 'bash') return input;
+  let size = 0;
+  try { size = JSON.stringify(input).length; } catch { size = Infinity; }
+  if (size <= EVALUATE_INPUT_MAX_CHARS) return input;
+  const out = {};
+  for (const k of PATH_KEYS) if (typeof input[k] === 'string') out[k] = input[k];
+  return out;
 }
 
 const EFFECT_TO_DECISION = Object.freeze({
@@ -364,7 +399,7 @@ function toHookOutput(d) {
  * @param {string} baseUrl   Local app base URL.
  * @returns {Promise<{permissionDecision: 'allow'|'deny'|'ask', message?: string}>}
  */
-async function decide(toolName, baseUrl, sessionId = null, toolInput = null) {
+async function decide(toolName, baseUrl, sessionId = null, toolInput = null, cwd = null) {
   const candidates = normalize(toolName);
   // Tool-permission rules key off the tool NAME. Egress rules key off the
   // DESTINATION, so a tool with no name-based rule can still be denied for
@@ -399,7 +434,7 @@ async function decide(toolName, baseUrl, sessionId = null, toolInput = null) {
       };
     }
   }
-  return decideEgress(toolName, toolInput, baseUrl, sessionId);
+  return decideEgress(toolName, toolInput, baseUrl, sessionId, cwd);
 }
 
 
@@ -415,21 +450,28 @@ async function decide(toolName, baseUrl, sessionId = null, toolInput = null) {
  * server cannot convey that intent, and wedging every agent on the machine
  * because the local app stopped is the wrong failure mode.
  */
-async function decideEgress(toolName, toolInput, baseUrl, sessionId) {
-  if (!isNetworkCapable(toolName)) return ALLOW;
+async function decideEgress(toolName, toolInput, baseUrl, sessionId, cwd = null) {
+  if (!needsEvaluate(toolName)) return ALLOW;
   try {
-    const result = await evaluateEgress(baseUrl, {
+    const body = {
       tool_name: toolName,
-      tool_input: toolInput || {},
+      tool_input: evaluateInput(toolName, toolInput),
       runtime_kind: RUNTIME_KIND,
       session_id: sessionId,
-    });
+    };
+    if (isInputTrimmed(toolName, toolInput)) body.input_trimmed = true;
+    if (typeof cwd === 'string' && cwd) body.cwd = cwd;
+    const result = await evaluateEgress(baseUrl, body);
     if (!result || result.action !== 'block') return ALLOW;
     const top = Array.isArray(result.verdicts)
       ? result.verdicts.find((v) => v && v.action === 'block')
       : null;
     let reason = (top && top.reason) || result.reason || 'Blocked by egress policy';
-    if (top && top.remediation) reason += ` ${top.remediation}`;
+    if ((result.decision === 'stop' || result.decision === 'hold') && typeof result.title === 'string') {
+      // An action rule: the title and reason, then how to allow it.
+      const how = typeof result.how_to_allow === 'string' ? result.how_to_allow : (top && top.remediation) || '';
+      reason = `${result.title}: ${(top && top.reason) || ''}`.trim() + (how ? `\n${how}` : '');
+    } else if (top && top.remediation) reason += ` ${top.remediation}`;
     return {
       decision: 'deny',
       reason,
@@ -467,9 +509,10 @@ async function main() {
   const baseUrl = resolveBaseUrl();
   const sessionId = (event && (event.session_id || event.sessionId)) || null;
   const toolInput = (event && (event.tool_input || event.toolInput)) || null;
+  const cwd = (event && typeof event.cwd === 'string' && event.cwd) || null;
   let decision = ALLOW;
   try {
-    decision = await decide(toolName, baseUrl, sessionId, toolInput);
+    decision = await decide(toolName, baseUrl, sessionId, toolInput, cwd);
   } catch {
     decision = ALLOW;
   }
@@ -506,6 +549,8 @@ async function main() {
     }
   }
   process.stdout.write(JSON.stringify(toHookOutput(decision)));
+  // Whether this decision reached the app, for the status line.
+  saveGuardReach();
   // Calls the egress check did not see are reported for pre-flight
   // matching. After the verdict is written; never changes it.
   if (shouldReportAttempt(toolName, decision)) {
@@ -514,13 +559,13 @@ async function main() {
 }
 
 /**
- * True when the egress check did not evaluate this call: a name-based deny
- * or ask stops before it, and a call that cannot reach the network never
- * goes there. Network-capable calls the egress check saw are matched there.
+ * True when the evaluate check did not see this call: a name-based deny or
+ * ask stops before it, and a tool it does not judge never goes there. Calls
+ * the evaluate check saw are matched there.
  */
 function shouldReportAttempt(toolName, decision) {
   if (!toolName || !decision || decision.egress) return false;
-  return !(decision.decision === 'allow' && isNetworkCapable(toolName));
+  return !(decision.decision === 'allow' && needsEvaluate(toolName));
 }
 
 function buildAttemptBody(toolName, toolInput, decision, sessionId) {
@@ -538,6 +583,8 @@ if (require.main === module) {
 }
 
 module.exports = {
+  needsEvaluate,
+  evaluateInput,
   shouldReportAttempt,
   buildAttemptBody,
   decide,

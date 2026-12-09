@@ -18,7 +18,7 @@ const INDEX_TS = path.join(__dirname, '../../../../src/securevector/plugins/open
 
 const GLOBAL_KEYS = ['__sv_seen_tools__', '__sv_scanned_tool_results__', '__sv_after_tool_call_live__'];
 
-function loadPlugin({ blockThreats = false } = {}) {
+function loadPlugin({ blockThreats = false, evaluate = { action: 'allow' } } = {}) {
   let src = stripTypeScriptTypes(fs.readFileSync(INDEX_TS, 'utf8'));
   src = src.replace(/import\s*\{[^}]*\}\s*from\s*["']\.\/config["'];?/, '');
   src = src.replace('export default', 'module.exports =');
@@ -39,7 +39,7 @@ function loadPlugin({ blockThreats = false } = {}) {
     if (u.pathname === '/api/tool-permissions/overrides') json = { overrides: [] };
     if (u.pathname === '/api/tool-permissions/synced-overrides') json = { synced: [] };
     if (u.pathname === '/analyze') json = { is_threat: false, risk_score: 0 };
-    if (u.pathname === '/api/egress/evaluate') json = { action: 'allow' };
+    if (u.pathname === '/api/egress/evaluate') json = evaluate;
     return { ok: true, json: async () => json };
   };
 
@@ -131,4 +131,41 @@ test('agent_end still audits when after_tool_call never fires (older OpenClaw)',
   handlers.tool_result_persist({ toolName: 'exec', toolCallId: 'old-1', message: { content: 'out' } }, {});
   await flush();
   assert.equal(scans(posts).length, 1);
+});
+
+test('a hold from the evaluate route is recorded with its reason sentence and the approvals line', async () => {
+  const reason = 'This deletes files outside the project.';
+  const approve = 'The person can approve it in SecureVector under Approvals.';
+  const { handlers, posts } = loadPlugin({
+    blockThreats: true,
+    evaluate: {
+      action: 'block', decision: 'hold', rule_id: 'sv.action.delete_outside', title: 'Delete outside the project',
+      how_to_allow: approve, request_filed: true, reason: `Delete outside the project: ${reason} ${approve}`,
+      verdicts: [{ action: 'block', rule_id: 'sv.action.delete_outside', reason, remediation: approve }],
+    },
+  });
+  const event = { toolName: 'webfetch', toolCallId: 'call-h', params: { url: 'https://x.example' }, result: { content: [{ type: 'text', text: 'ok' }] } };
+  await handlers.after_tool_call(event, { sessionKey: 's', toolName: 'webfetch', toolCallId: 'call-h' });
+  await flush();
+  const row = audits(posts)[0];
+  assert.ok(row.body.reason.includes(reason), row.body.reason);
+  assert.ok(row.body.reason.includes(approve), row.body.reason);
+});
+
+test('a sequence hold with no blocking verdict is recorded with the top-level reason', async () => {
+  const { handlers, posts } = loadPlugin({
+    blockThreats: true,
+    evaluate: {
+      action: 'block', network_capable: true,
+      reason: 'Held: this session read a credential file, then made a network call. The person can approve it in SecureVector under Approvals.',
+      coverage: null,
+      verdicts: [{ host: 'files.example.net', operation: 'write', kind: 'http', action: 'allow', rule_id: null, rule_title: null, severity: null, reason: null, remediation: null, promotable: false, confidence: 'high' }],
+    },
+  });
+  const event = { toolName: 'webfetch', toolCallId: 'call-s', params: { url: 'https://files.example.net/up' }, result: { content: [{ type: 'text', text: 'ok' }] } };
+  await handlers.after_tool_call(event, { sessionKey: 's', toolName: 'webfetch', toolCallId: 'call-s' });
+  await flush();
+  const row = audits(posts)[0];
+  assert.ok(row.body.reason.includes('read a credential file, then made a network call'), row.body.reason);
+  assert.ok(row.body.reason.includes('The person can approve it in SecureVector under Approvals.'), row.body.reason);
 });

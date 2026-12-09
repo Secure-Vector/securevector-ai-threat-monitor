@@ -17,7 +17,7 @@ import logging
 import os
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import AsyncGenerator, Optional
+from typing import Any, AsyncGenerator, Optional
 
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -136,6 +136,16 @@ async def _retry_agent_terminals(app: FastAPI, db) -> None:
             return
 
 
+async def _stop_llm_proxy_on_shutdown() -> None:
+    """Lifespan teardown step for the LLM proxy subprocess. Never raises."""
+    try:
+        from securevector.app.server.routes.proxy import shutdown_proxy
+
+        await shutdown_proxy()
+    except Exception as _e:  # noqa: BLE001
+        logger.warning(f"Could not stop the LLM proxy cleanly: {type(_e).__name__}")
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     """
@@ -144,12 +154,27 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     Handles startup and shutdown events, including database initialization.
     """
     logger.info("API server starting up...")
+    # One running app per data folder, whichever way the server is started
+    # (main(), run_web, a uvicorn factory). A second server fails here.
+    from securevector.app.utils import instance_lock
+
+    _lock_dir = getattr(app.state, "instance_lock_dir", None) or instance_lock._key(None)
+    if not instance_lock.held(_lock_dir):
+        instance_lock.acquire(getattr(app.state, "port", None), _lock_dir)
+        app.state.instance_lock_dir = _lock_dir
+        app.state.instance_lock_taken = True
+    app.state.evaluation_closed = False   # set again when this app shuts down
     from securevector.app.services.decisions import warn_if_peer_check_off
 
     warn_if_peer_check_off()
     from securevector.app.services.confirmations import warn_if_off as warn_if_approvals_off
 
     warn_if_approvals_off()
+    # The processes that read large tool calls start (warm) now, so the
+    # first large call is not read by a cold process.
+    from securevector.app.services import heavy_compute
+
+    heavy_compute.warm()
 
     # Initialize database and run migrations
     from securevector.app.database.connection import get_database
@@ -159,6 +184,14 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     await db.connect()
     await init_database_schema(db)
     logger.info("Database initialized")
+
+    # A terminal session's request text was held in memory: pending terminal
+    # requests cannot be shown in full after a restart, so they expire.
+    try:
+        from securevector.app.services import terminal_holds
+        await terminal_holds.expire_after_restart(db)
+    except Exception as e:  # noqa: BLE001 - startup continues
+        logger.warning("Terminal request expiry skipped: %s", type(e).__name__)
 
     # Apply svconfig.yml config (creates default if missing)
     from securevector.app.utils.config_file import apply_config_to_db, load_config
@@ -340,6 +373,10 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         except Exception:
             logger.debug("Stopping terminal tasks on shutdown failed", exc_info=True)
 
+    # LLM proxy subprocess: stop it and revert what stop_proxy() reverts,
+    # so the next launch does not find the port taken by an orphan.
+    await _stop_llm_proxy_on_shutdown()
+
     try:
         from securevector.app.services.cloud_sync import stop_cloud_sync
         await stop_cloud_sync()
@@ -367,6 +404,46 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     except Exception:
         logger.debug("Removing the fleet task-event sink failed", exc_info=True)
 
+    await close_evaluation_and_database(app)
+
+
+async def close_evaluation_and_database(app: Any) -> None:
+    """The last shutdown steps, within 5 s whatever happens: the evaluation
+    loops, their connections and the large-input worker processes this app
+    started, then the main database, then the data folder lock."""
+    begun = asyncio.get_running_loop().time()
+    try:
+        # Calls still arriving are answered at once and start nothing.
+        app.state.evaluation_closed = True
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        # The evaluation loops, their connections and the large-input
+        # worker processes this app started (bounded inside, about 4 s at most).
+        from securevector.app.server.routes.egress import shutdown_evaluation
+
+        await asyncio.wait_for(shutdown_evaluation(), 4.2)
+    except (Exception, asyncio.CancelledError):  # noqa: BLE001 - shutdown continues, even when cancelled
+        logger.debug("Evaluation shutdown did not finish in time", exc_info=True)
+    finally:
+        # The database connection's thread is not a daemon: left open, it
+        # kept the process alive after Ctrl+C (the interpreter waits for it).
+        try:
+            from securevector.app.database.connection import get_database as _get_db
+            from securevector.app.server.routes.egress import _close_conn
+
+            left = 4.9 - (asyncio.get_running_loop().time() - begun)
+            await _close_conn(_get_db(), max(0.2, left))
+        except (Exception, asyncio.CancelledError):  # noqa: BLE001 - shutdown continues, even when cancelled
+            logger.debug("Closing the database at shutdown failed", exc_info=True)
+        finally:
+            # Last: the data folder lock this startup took (main() holds its
+            # own until the process ends).
+            if getattr(app.state, "instance_lock_taken", False):
+                from securevector.app.utils import instance_lock
+
+                instance_lock.release(app.state.instance_lock_dir)
+
 
 def create_app(host: str = "127.0.0.1", port: int = 8741) -> FastAPI:
     """
@@ -391,6 +468,21 @@ def create_app(host: str = "127.0.0.1", port: int = 8741) -> FastAPI:
         lifespan=lifespan,
     )
     app.state.port = port
+    # One running app per data folder, taken here as well as at startup so a
+    # server run with the lifespan off cannot reach the database unlocked.
+    from securevector.app.utils import instance_lock
+
+    app.state.instance_lock_dir = instance_lock._key(None)
+    app.state.instance_lock_taken = not instance_lock.held(app.state.instance_lock_dir)
+    try:
+        instance_lock.acquire(port if app.state.instance_lock_taken else None, app.state.instance_lock_dir)
+    except instance_lock.AlreadyRunning as exc:
+        # The same one plain line as a second start of the app (main.py),
+        # also when a server loads this factory itself (lifespan off).
+        import sys
+
+        print(str(exc), file=sys.stderr)
+        raise SystemExit(1) from None
     # The address the app listens on; Remote access mode is offered only
     # when it is not loopback only.
     app.state.bind_host = host
@@ -658,6 +750,7 @@ def create_app(host: str = "127.0.0.1", port: int = 8741) -> FastAPI:
     # v5.2.0 #202 — Cost / Token Optimizer (opt-in transcript waste analysis).
     from securevector.app.server.routes import cost_optimizer
     app.include_router(cost_optimizer.router, prefix="/api", tags=["Cost Optimizer"])
+    from securevector.app.server.routes import feedback as _feedback; app.include_router(_feedback.router, prefix="/api", tags=["Feedback"])  # noqa: E702
 
     # Serve web UI static files
     if WEB_ASSETS_PATH.exists():

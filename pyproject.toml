@@ -47,7 +47,10 @@ markers = [
     "asyncio: marks tests as async tests",
     "benchmark: marks tests as benchmark tests (deselect with '-m \"not benchmark\"')",
     "slow: marks tests as slow (deselect with '-m \"not slow\"')",
-    "integration: marks tests as integration tests"
+    "integration: marks tests as integration tests",
+    "quality: runs the labelled quality sets through the real pipeline (tests/quality)",
+    "timing: passes or fails on how fast the machine is (tests/conftest.py lists them)",
+    "fixed_route_time: the evaluate route keeps its real time limits on a slow machine"
 ]
 filterwarnings = [
     "error",

@@ -27,7 +27,7 @@ Legal/UX boundaries from the idea page's pre-implementation review:
 
 import logging
 import secrets
-from typing import Optional
+from typing import Any, Optional
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
 from pydantic import BaseModel, Field
@@ -310,15 +310,65 @@ async def list_requests(
             else:
                 logger.warning(f"JIT expiry failed: {e}")
         items = await repo.list_requests(status=status)
+        # A terminal session's request text lives in memory only.
+        from securevector.app.services import terminal_holds
+        await terminal_holds.attach(db, items)
         return {"items": items, "pending": await repo.pending_count()}
     except Exception as e:
         logger.error(f"Failed to list JIT requests: {e}")
         raise HTTPException(status_code=500, detail=str(e))
 
 
+def request_ref(request_id: Optional[str]) -> str:
+    """Short reference for a request, shown on the page next to it and in
+    the confirmation the person answers (api.js `jitRef` matches it)."""
+    raw = str(request_id or "")
+    if raw.startswith("jitreq_"):
+        raw = raw[len("jitreq_"):]
+    return "".join(ch for ch in raw if ch.isascii() and ch.isalnum())[:6].upper()
+
+
+def _plain(text: Any, limit: int) -> str:
+    """Text for a confirmation: control, format (zero-width, bidirectional)
+    and separator characters removed, whitespace runs collapsed, cut to
+    `limit` characters."""
+    import unicodedata
+
+    out = []
+    for ch in str(text or ""):
+        cat = unicodedata.category(ch)
+        if ch in "\t\n\r\v\f":
+            out.append(" ")
+        elif cat in ("Cc", "Cf", "Cs", "Co", "Cn", "Zl", "Zp"):
+            continue
+        else:
+            out.append(ch)
+    return " ".join("".join(out).split())[:limit]
+
+
+async def _request_folder(row: dict) -> Optional[str]:
+    """The working folder of the session that asked, when known."""
+    sid = row.get("session_id")
+    if sid:
+        try:
+            found = await get_database().fetch_one(
+                "SELECT folder FROM terminal_tasks WHERE session_id = ? "
+                "ORDER BY created_at DESC, rowid DESC LIMIT 1", (sid,))
+            if found and found[0]:
+                return str(found[0])
+        except Exception:  # noqa: BLE001 - no folder is shown
+            pass
+    try:
+        from securevector.app.terminals.store import cwd_from_preview
+
+        return cwd_from_preview(row.get("call_preview"))
+    except Exception:  # noqa: BLE001
+        return None
+
+
 async def _decision_summary(request_id: str, verb: str) -> Optional[str]:
-    """What the person is asked to confirm, e.g. "Allow Claude Code in
-    webapp to run: Bash"."""
+    """What the person is asked to confirm, e.g. "Request A1B2C3. Allow
+    Claude Code to run: Bash, npm test. Folder: /Users/me/webapp"."""
     from securevector.app.services import confirmations
     if not confirmations.enabled():
         return None
@@ -330,16 +380,25 @@ async def _decision_summary(request_id: str, verb: str) -> Optional[str]:
         return None
     from securevector.app.services.config_trust_scan import HARNESS_LABELS
     kind = row.get("runtime_kind") or ""
-    who = HARNESS_LABELS.get(kind, kind or "the agent")
-    tool = str(row.get("tool_id") or "a tool")[:80]
+    who = _plain(HARNESS_LABELS.get(kind, kind or "the agent"), 40)
+    tool = _plain(row.get("tool_id") or "a tool", 60) or "a tool"
+    ref = f"Request {request_ref(row.get('id') or request_id)}. "
     if row.get("rule_source") == "delegate":
-        return f"{verb} the delegated task from {who}"
+        return f"{ref}{verb} the delegated task from {who}"
     # A request bound to one held call names that call, so "Allow once"
     # is confirmed with the arguments in view.
-    preview = row.get("call_preview") if row.get("call_fingerprint") else None
+    full = _plain(row.get("call_preview"), 100_000) if row.get("call_fingerprint") else ""
+    preview = full[:120]
     if preview:
-        tool = f"{tool} with {str(preview)[:160]}"
-    return f"{verb} {who} to run: {tool}" if verb == "Allow" else f"{verb} {who}: {tool}"
+        tool = f"{tool}, {preview}"
+        if len(full) > len(preview):
+            tool = f"{tool} (+{len(full) - len(preview)} more characters)"
+    text = f"{verb} {who} to run: {tool}" if verb == "Allow" else f"{verb} {who}: {tool}"
+    folder = await _request_folder(row)
+    folder = _plain(folder, 200) if folder else ""
+    if len(folder) > 80:
+        folder = "..." + folder[-77:]
+    return f"{ref}{text}" + (f". Folder: {folder}" if folder else "")
 
 
 @router.post("/jit/requests/{request_id}/approve")
@@ -359,6 +418,12 @@ async def approve_request(
     if not confirmations.is_replay(request):
         _require_ui_token(x_sv_ui_token)
     await decisions.refuse_governed_caller(request)
+    # A terminal session request is approved only where a person can be
+    # asked on screen (see terminal_holds.NO_PERSON_CHANNEL).
+    _req0 = await JitAccessRepository(get_database()).get_request(request_id)
+    if _req0 and _req0.get("origin") == "terminal" and not confirmations.has_person_channel():
+        from securevector.app.services.terminal_holds import NO_PERSON_CHANNEL
+        raise HTTPException(status_code=403, detail=NO_PERSON_CHANNEL)
     await confirmations.gate(request, summary=await _decision_summary(request_id, "Allow"))
     try:
         db = get_database()
@@ -482,6 +547,8 @@ async def revoke_grant(
     if isinstance(remote, dict):
         return await remote_access.remote_revoke(request, remote, grant_id)
     _require_ui_token(x_sv_ui_token)
+    from securevector.app.services import decisions
+    await decisions.refuse_governed_caller(request)
     try:
         db = get_database()
         ok = await JitAccessRepository(db).revoke_grant(grant_id)

@@ -169,6 +169,8 @@ class EgressRepository:
 
         `session_verified` says the session id was proven by the launched
         task's hook token; only such rows can ever be granted from."""
+        from securevector.app.services.call_rules import mask_values
+
         conn = await self.db.connect()
         written = 0
         for verdict in list(verdicts)[:MAX_ATTEMPTS_PER_CALL]:
@@ -182,11 +184,12 @@ class EgressRepository:
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
-                    attempt.host, attempt.port, attempt.scheme, attempt.operation,
+                    # A secret value the session read is never stored (sequence rules' value match).
+                    mask_values(session_id, attempt.host), attempt.port, attempt.scheme, attempt.operation,
                     attempt.kind, verdict.action, verdict.rule_id, verdict.severity,
                     attempt.confidence, attempt.detector, tool_name, runtime_kind,
                     session_id, request_id,
-                    (attempt.evidence or "")[:MAX_EVIDENCE_CHARS],
+                    mask_values(session_id, attempt.evidence or "")[:MAX_EVIDENCE_CHARS],
                     verdict.reason,
                     1 if (session_id and session_verified) else 0,
                 ),

@@ -145,7 +145,7 @@ When the proxy is running on port `8742`, it forwards requests to LLM providers:
 | `http://localhost:8742/openai/v1/*` | OpenAI |
 | `http://localhost:8742/anthropic/*` | Anthropic |
 | `http://localhost:8742/ollama/v1/*` | Ollama |
-| `http://localhost:8742/{provider}/v1/*` | Any of 19 supported providers |
+| `http://localhost:8742/{provider}/v1/*` | Any of 13 supported providers |
 
 All requests are scanned for threats before forwarding. All responses are optionally scanned for data leaks.
 

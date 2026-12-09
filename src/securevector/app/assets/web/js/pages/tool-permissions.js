@@ -1828,8 +1828,16 @@ const ToolPermissionsPage = {
             const note = document.createElement('div');
             note.style.cssText = 'position: relative; font-size: 12px; color: var(--text-secondary); line-height: 1.5; padding: 8px 32px 8px 12px; background: rgba(94,173,184,0.06); border: 1px solid var(--border-default); border-radius: 6px;';
             const noteText = document.createElement('div');
-            noteText.innerHTML = '<strong style="color:var(--text-primary);">OpenClaw tools detected.</strong> SecureVector auto-detected your running OpenClaw proxy and added its Google Workspace tools (Gmail, Drive, Calendar, Meet, etc.) below.';
+            const noteTitle = document.createElement('strong');
+            noteTitle.style.cssText = 'color:var(--text-primary);';
+            noteTitle.textContent = 'OpenClaw tools. ';
+            const noteBody = document.createElement('span');
+            noteBody.textContent = this._openclawNoteText(null);
+            noteText.appendChild(noteTitle);
+            noteText.appendChild(noteBody);
             note.appendChild(noteText);
+            // Mention a running proxy only when the proxy status says one runs.
+            API.getProxyStatus().then(st => { noteBody.textContent = this._openclawNoteText(st); }).catch(() => {});
             const closeNote = document.createElement('button');
             closeNote.textContent = '×';
             closeNote.style.cssText = 'position: absolute; top: 4px; right: 8px; background: none; border: none; color: var(--text-muted); font-size: 16px; cursor: pointer; line-height: 1; padding: 0;';
@@ -2278,6 +2286,7 @@ const ToolPermissionsPage = {
             const accent = categoryAccents[tool.category] || { color: '#64748b', bg: 'rgba(100,116,139,0.12)' };
             listWrap.appendChild(this._createToolListCard(tool, accent, categoryLabels));
         });
+        this._addMarkCounts(listWrap);
         if (activeList.length === 0 && this._activeCategory !== '__custom__') {
             const placeholder = document.createElement('div');
             placeholder.style.cssText = 'padding: 24px 12px; text-align: center; font-size: 12px; color: var(--text-muted); border: 1px dashed var(--border-default); border-radius: 8px;';
@@ -2471,7 +2480,7 @@ const ToolPermissionsPage = {
             count.textContent = `${pending.length} waiting`;
             title.appendChild(count);
             panel.appendChild(title);
-            pending.forEach(r => panel.appendChild(this._jitRequestCard(r, refresh)));
+            pending.forEach(r => panel.appendChild(this._jitRequestCard(r, refresh, pending)));
             box.appendChild(panel);
         }
 
@@ -2541,9 +2550,38 @@ const ToolPermissionsPage = {
         return panel;
     },
 
-    _jitRequestCard(req, refresh) {
+    /** The OpenClaw tools note, true to the proxy status (`/api/proxy/status`). */
+    _openclawNoteText(proxy) {
+        return (proxy && proxy.running && proxy.openclaw)
+            ? 'Found through your running OpenClaw proxy: its Google Workspace tools are listed below.'
+            : 'Its Google Workspace tools (Gmail, Drive, Calendar, Meet) are listed below.';
+    },
+
+    _jitRequestCard(req, refresh, pending) {
         const card = document.createElement('div');
         card.className = 'jit-card';
+
+        // A terminal session's request: Deny or Allow once, text as plain text.
+        if (window.TerminalRequest && TerminalRequest.isTerminal(req)) {
+            const decide = async (ids, act, dur) => {
+                card.querySelectorAll('button').forEach(x => { x.disabled = true; });
+                try {
+                    for (const id of ids) {
+                        if (act === 'approve') await API.approveJitRequest(id, dur);
+                        else await API.denyJitRequest(id);
+                    }
+                } catch (e) {
+                    if (window.Toast) Toast.error('Decision failed: ' + e.message);
+                }
+                refresh();
+            };
+            card.appendChild(TerminalRequest.build(req, {
+                items: pending || [req],
+                onDecide: (id, act, dur) => decide([id], act, dur),
+                onDenyAll: (_sid, ids) => decide(ids, 'deny'),
+            }));
+            return card;
+        }
 
         // A delegation request shows the full prompt, not a tool grant.
         if (window.DelegationUI && DelegationUI.isDelegate(req)) {
@@ -2608,7 +2646,8 @@ const ToolPermissionsPage = {
         const updateCopy = () => {
             const durTxt = duration === '15m' ? '15 minutes'
                 : duration === '1h' ? '1 hour' : 'the rest of this session';
-            copy.textContent = `You are granting ${rt} access to ${req.tool_id} on this device for ${durTxt}.`;
+            copy.textContent = `You are granting ${rt} access to ${req.tool_id} on this device for ${durTxt}.` +
+                (typeof API !== 'undefined' && API.jitRef ? ` Request ${API.jitRef(req.id)}.` : '');
         };
         updateCopy();
         card.appendChild(copy);
@@ -3730,6 +3769,20 @@ const ToolPermissionsPage = {
         return wrap;
     },
 
+    /** "N wrong of M marked" beside each tool whose blocks were marked. */
+    async _addMarkCounts(listWrap) {
+        if (!window.FeedbackMark) return;
+        const counts = await FeedbackMark.loadCounts();
+        listWrap.querySelectorAll('[data-tool-row="1"]').forEach(row => {
+            const html = FeedbackMark.countHtml(counts, row.dataset.toolId);
+            const name = row.querySelector('[data-tool-name="1"]');
+            if (!html || !name || row.querySelector('.fbm-count')) return;
+            const slot = document.createElement('span');
+            slot.innerHTML = html;
+            name.insertAdjacentElement('afterend', slot);
+        });
+    },
+
     _createToolListCard(tool, accent, categoryLabels) {
         const isManagedRow = !!(tool.is_synced || tool.is_last_resort);
 
@@ -3822,6 +3875,7 @@ const ToolPermissionsPage = {
         nameEl.type = 'button';
         nameEl.style.cssText = 'font-weight: 600; font-size: 13px; color: var(--text-primary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; background: transparent; border: 0; padding: 0; text-align: start; cursor: pointer; min-width: 0; max-width: 240px; font-family: inherit; line-height: 1.3;';
         nameEl.textContent = tool.name || tool.tool_id;
+        nameEl.dataset.toolName = '1';
         // Hover-tooltip carrying the tool's description so users can
         // read "what does this tool do" without clicking through to
         // the details panel. Falls back to "(no description)" so the

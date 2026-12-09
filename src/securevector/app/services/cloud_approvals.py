@@ -93,6 +93,7 @@ R_DURATION = "duration_not_allowed"
 R_FP_REQUIRED = "fingerprint_required"
 R_FP_MISMATCH = "fingerprint_mismatch"
 R_NOT_GRANTABLE = "not_grantable"
+R_TERMINAL = "terminal_session"
 
 _STATE_SETTINGS = "settings"
 _STATE_SINCE = "decisions_since"
@@ -261,6 +262,7 @@ def cloud_approvable(req: Mapping[str, Any], settings: Mapping[str, Any]) -> boo
     return bool(
         settings.get("enabled")
         and req.get("rule_source") != "delegate"
+        and req.get("origin") != "terminal"
         and not is_device_only(req, settings)
         and harness_has_approvals(req.get("runtime_kind"))
     )
@@ -433,7 +435,7 @@ async def sync_requests_once(db, now: Optional[datetime] = None) -> int:
     rows = await db.fetch_all(
         "SELECT r.*, s.last_state AS _shared_state FROM jit_access_requests r "
         "LEFT JOIN cloud_approval_shared s ON s.request_id = r.id "
-        "WHERE COALESCE(r.rule_source, '') != 'delegate' "
+        "WHERE COALESCE(r.rule_source, '') != 'delegate' AND COALESCE(r.origin, '') != 'terminal' "
         "AND (r.requested_at >= ? OR (s.request_id IS NOT NULL AND s.last_state = 'waiting')) "
         "ORDER BY r.requested_at, r.id LIMIT ?",
         (since, MAX_REQUESTS_PER_PASS),
@@ -653,6 +655,16 @@ async def apply_cloud_decision(db, decision: Mapping[str, Any], *,
     if not found:
         return await reject(R_NOT_FOUND)
     req = dict(found)
+    if req.get("origin") == "terminal":
+        from securevector.app.services.terminal_holds import LOCAL_ONLY
+
+        await _audit(
+            db, "decision.cloud_rejected",
+            reason=f"Decision from SecureVector Cloud not applied: terminal session. {LOCAL_ONLY}",
+            preview=f"decision={verb} by=cloud:{user} request={rid} reason={R_TERMINAL}",
+            session_id=req.get("session_id"), harness=req.get("runtime_kind"),
+        )
+        return "rejected", R_TERMINAL
     shared = await db.fetch_one("SELECT 1 AS s FROM cloud_approval_shared WHERE request_id = ?", (rid,))
     if not shared or req.get("rule_source") == "delegate":
         return await reject(R_NOT_SHARED)

@@ -103,23 +103,40 @@ const ResponseRungs = {
     harnessLabel(id) { return this.HARNESS_WORDS[id] || String(id || ''); },
 
     progressText(m) {
-        return `${m.sessions} of ${m.sessions_needed} sessions, ${m.days} of ${m.days_needed} days, ${m.unintended} unintended`;
+        return `${m.sessions} of ${m.sessions_needed} sessions, ${m.days} of ${m.days_needed} days, ${m.unintended} marked not needed`;
+    },
+
+    /** Sequence-rule events in test mode, app-launched and terminal
+     *  sessions counted apart; empty when there are none. */
+    testEventsText(m) {
+        const t = m && m.test_events;
+        if (!t || !(t.app || t.terminal)) return '';
+        return `Rule events in test mode: ${t.app || 0} from app sessions, ${t.terminal || 0} from terminal sessions`;
     },
 
     modeRowHtml(m) {
-        const active = m.mode === 'active';
+        const mode = m.mode === 'active' || m.mode === 'off' ? m.mode : 'shadow';
+        const active = mode === 'active';
         const id = this._esc(m.harness);
         const hl = this._esc(this.harnessLabel(m.harness));
-        const state = active ? 'On' : (m.can_activate ? 'Test mode, ready' : 'Test mode');
+        const state = active ? 'On' : (mode === 'off' ? 'Off' : (m.can_activate ? 'Test mode, ready' : 'Test mode'));
         const prog = this.progressText(m) + (m.early_ended && !m.complete ? ', ended early' : '');
-        const acts = active
-            ? `<button type="button" class="btn btn-sm" data-rung-shadow="${id}" aria-label="Back to test mode for ${hl}">Back to test mode</button>`
-            : `<button type="button" class="btn btn-sm btn-primary" data-rung-on="${id}"${m.can_activate ? '' : ' disabled'} aria-label="Turn on automatic actions for ${hl}">Turn on</button>`
-              + (m.can_activate ? '' : `<button type="button" class="btn btn-sm" data-rung-early="${id}" aria-label="End test mode early for ${hl}">End test mode early</button>`)
-              + `<button type="button" class="btn btn-sm" data-rung-shadow="${id}" aria-label="Back to test mode for ${hl}">Back to test mode</button>`;
+        const pressed = (k) => ` aria-pressed="${mode === k ? 'true' : 'false'}"`;
+        // Off, Test, On: one choice each. On waits for a finished test period.
+        const acts = `<button type="button" class="btn btn-sm" data-rung-off="${id}"${pressed('off')} aria-label="Set ${hl} to Off">Off</button>`
+            + `<button type="button" class="btn btn-sm" data-rung-shadow="${id}"${pressed('shadow')} aria-label="Set ${hl} to Test">Test</button>`
+            + `<button type="button" class="btn btn-sm btn-primary" data-rung-on="${id}"${(m.can_activate || active) ? '' : ' disabled'}${pressed('active')} aria-label="Turn on automatic actions for ${hl}">On</button>`
+            + ((m.can_activate || active) ? '' : `<button type="button" class="btn btn-sm" data-rung-early="${id}" aria-label="End test mode early for ${hl}">End test mode early</button>`);
+        const blocking = (!active && !m.can_activate && Array.isArray(m.blocking) && m.blocking.length)
+            ? `<div class="rung-mode-progress">${this._esc(m.blocking.join(', '))}</div>` : '';
+        const note = m.note ? `<div class="rung-mode-progress">${this._esc(m.note)}</div>` : '';
+        // Until a mode is chosen, what the credential rule does (server text).
+        const ruleDefault = m.rule_default ? `<div class="rung-mode-progress">${this._esc(m.rule_default)}</div>` : '';
+        const events = this.testEventsText(m);
+        const counts = events ? `<div class="rung-mode-progress">${this._esc(events)}</div>` : '';
         return `<div class="rung-mode-row" data-rung-row="${id}"><div class="rung-mode-head"><strong>${this._esc(this.harnessLabel(m.harness))}</strong>`
-            + `<span class="rung-mode-state"${active ? '' : ' title="Test mode logs only"'}>${this._esc(state)}</span></div>`
-            + `<div class="rung-mode-progress">${this._esc(prog)}</div>`
+            + `<span class="rung-mode-state"${mode === 'shadow' ? ' title="Test mode logs only"' : ''}>${this._esc(state)}</span></div>`
+            + `<div class="rung-mode-progress">${this._esc(prog)}</div>${counts}${blocking}${note}${ruleDefault}`
             + `<div class="rung-mode-actions">${acts}</div><div class="rung-mode-confirm" data-rung-confirm="${id}" hidden></div></div>`;
     },
 
@@ -138,10 +155,20 @@ const ResponseRungs = {
         }
         const modes = (data && data.modes) || [];
         if (!modes.length) {
-            host.innerHTML = '<div class="rung-mode-empty">No agent sessions yet.</div>';
-            return;
+            // Before any agent is seen: the default in force (server text)
+            // and Off per agent tool. On waits for a test period.
+            const ruleDefault = data && data.rule_default
+                ? `<div class="rung-mode-progress">${this._esc(data.rule_default)}</div>` : '';
+            const rows = Object.entries(this.HARNESS_WORDS).map(([hid, label]) => {
+                const id = this._esc(hid);
+                return `<div class="rung-mode-row" data-rung-row="${id}"><div class="rung-mode-head"><strong>${this._esc(label)}</strong></div>`
+                    + `<div class="rung-mode-actions"><button type="button" class="btn btn-sm" data-rung-off="${id}" aria-pressed="false" aria-label="Set ${this._esc(label)} to Off">Off</button></div>`
+                    + `<div class="rung-mode-confirm" data-rung-confirm="${id}" hidden></div></div>`;
+            }).join('');
+            host.innerHTML = '<div class="rung-mode-empty">No agent sessions yet.</div>' + ruleDefault + rows;
+        } else {
+            host.innerHTML = modes.map(m => this.modeRowHtml(m)).join('');
         }
-        host.innerHTML = modes.map(m => this.modeRowHtml(m)).join('');
         const reload = () => this.renderCard(host, api);
         const confirmBox = (id) => host.querySelector(`[data-rung-confirm="${id}"]`);
         const ask = (id, text, label, run) => {
@@ -164,14 +191,16 @@ const ResponseRungs = {
                     () => api.terminalsRungMode(id, { mode: 'active' }));
             };
         });
-        host.querySelectorAll('[data-rung-shadow]').forEach(b => {
-            b.onclick = async () => {
-                const id = b.getAttribute('data-rung-shadow');
-                try { await api.terminalsRungMode(id, { mode: 'shadow' }); await reload(); } catch (e) {
-                    const box = confirmBox(id);
-                    if (box) { box.hidden = false; box.innerHTML = `<span class="rung-mode-error">${this._esc((e && e.message) || 'Could not change the mode')}</span>`; }
-                }
-            };
+        [['data-rung-shadow', 'shadow'], ['data-rung-off', 'off']].forEach(([attr, mode]) => {
+            host.querySelectorAll(`[${attr}]`).forEach(b => {
+                b.onclick = async () => {
+                    const id = b.getAttribute(attr);
+                    try { await api.terminalsRungMode(id, { mode }); await reload(); } catch (e) {
+                        const box = confirmBox(id);
+                        if (box) { box.hidden = false; box.innerHTML = `<span class="rung-mode-error">${this._esc((e && e.message) || 'Could not change the mode')}</span>`; }
+                    }
+                };
+            });
         });
         host.querySelectorAll('[data-rung-early]').forEach(b => {
             b.onclick = async () => {

@@ -169,7 +169,8 @@ async def on_rule(db, session_id: str, harness: Optional[str], rule: str,
 async def _held_count(db, session_id: str, mode: str) -> int:
     try:
         row = await db.fetch_one(
-            "SELECT COUNT(*) AS n FROM response_holds WHERE session_id = ? AND mode = ? AND rule != ?",
+            "SELECT COUNT(*) AS n FROM response_holds WHERE session_id = ? AND mode = ? AND rule != ? "
+            "AND outcome IS NULL",
             (session_id, mode, RULE_STOP),
         )
         return int(row["n"] or 0) if row else 0
@@ -402,18 +403,21 @@ def notify_argv(text: str) -> Optional[list]:
     to an AppleScript run handler on macOS, never script source; after
     `--` and with markup escaped for notify-send on Linux."""
     if sys.platform == "darwin":
-        return ["osascript", "-e", "on run argv", "-e",
+        # Absolute paths: a program earlier on PATH must not stand in.
+        return ["/usr/bin/osascript", "-e", "on run argv", "-e",
                 'display notification (item 1 of argv) with title "SecureVector"', "-e", "end run", "--", text]
     if sys.platform.startswith("linux"):
         safe = text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
-        return ["notify-send", "--", "SecureVector", safe]
+        path = next((p for p in ("/usr/bin/notify-send", "/bin/notify-send") if os.path.exists(p)),
+                    "/usr/bin/notify-send")
+        return [path, "--", "SecureVector", safe]
     return None
 
 
 def _notify(text: str) -> None:
     try:
         argv = notify_argv(text)
-        if argv and shutil.which(argv[0]):
+        if argv and os.path.exists(argv[0]):
             subprocess.run(argv, timeout=10, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
     except Exception:  # noqa: BLE001 - the page still shows the mark
         logger.debug("stop switch notification failed")

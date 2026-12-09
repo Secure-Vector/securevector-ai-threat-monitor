@@ -7,9 +7,9 @@ SecureVector inspects every tool call your AI agent makes and records a decision
 Two inputs combine to produce the `action` column in Tool Activity:
 
 1. **The tool's permission policy** in SecureVector — one of `allow`, `block`, or `log_only`. Configurable on the **Tool Permissions** page.
-2. **Block mode** — a global toggle (Dashboard → Block Mode, or `block_mode` in `svconfig.yml`) that turns on the proxy for active enforcement. With block mode off, `block` policies are demoted to `log_only` so nothing is actually rejected.
+2. **Block Mode**: a global setting for proxy traffic (Dashboard → Block Mode, `block_mode` in `svconfig.yml`, `block_threats` in the settings API). It does not start the proxy. With Block Mode off, `block` policies are demoted to `log_only` so nothing is actually rejected.
 
-| Tool policy (SV) | Block mode | Recorded action | What actually happens |
+| Tool policy (SV) | Block Mode | Recorded action | What actually happens |
 |---|---|---|---|
 | **allow** | either | `allow` | Tool call runs. Logged as allowed. |
 | **block** | **ON** (proxy running) | `block` | Proxy rejects the tool call before the LLM sees a result. Gateway log: `TOOL BLOCKED — <tool>`. |
@@ -18,8 +18,8 @@ Two inputs combine to produce the `action` column in Tool Activity:
 
 ### Quick guide
 
-- **Want a passive audit trail without changing agent behavior?** Keep block mode OFF — everything is captured as `log_only` or `allow`.
-- **Want hard enforcement?** Turn block mode ON and start the proxy — `block` policies start rejecting tool calls at the proxy layer.
+- **Want a passive audit trail without changing agent behavior?** Keep Block Mode OFF — everything is captured as `log_only` or `allow`.
+- **Want hard enforcement?** Turn Block Mode ON and start the proxy — `block` policies start rejecting tool calls at the proxy layer.
 
 ## Which integrations log tool calls?
 
@@ -37,7 +37,7 @@ OpenClaw users get the richest audit because the plugin also captures MCP-only t
 
 ## Essential tools and custom tools
 
-SecureVector ships **66 essential tool definitions** covering workspace I/O, shell execution, network calls, credentials, and more. **54 of them default to `block`** (activated when block mode is on); the rest default to `allow` or `log_only`.
+SecureVector ships **66 essential tool definitions** covering workspace I/O, shell execution, network calls, credentials, and more. **54 of them default to `block`** (activated when Block Mode is on); the rest default to `allow` or `log_only`.
 
 To override defaults or add project-specific tools:
 
@@ -69,10 +69,10 @@ None of these are great. Built-in forwarding is the real answer and it's coming.
 ## API reference
 
 ```bash
-# Read settings (block mode, tool_permissions_enabled)
+# Read settings (block_threats is Block Mode, tool_permissions_enabled)
 curl http://localhost:8741/api/settings
 
-# Enable/disable block mode
+# Turn Block Mode on or off
 curl -X PUT http://localhost:8741/api/settings \
   -H "Content-Type: application/json" \
   -d '{"block_threats": true}'
@@ -99,5 +99,5 @@ curl -X POST http://localhost:8741/api/tool-permissions/call-audit \
 
 ## See also
 
-- [OpenClaw integration guide](./OPENCLAW.md) — plugin install, monitor mode, block mode
+- [OpenClaw integration guide](./OPENCLAW.md) — plugin install, monitor mode, Block Mode
 - Tool Permissions page in the SecureVector UI — view and edit per-tool policies

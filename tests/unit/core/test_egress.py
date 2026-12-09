@@ -117,6 +117,32 @@ class TestBaselineRules:
         result = decide(command, pack=pack)
         assert result.action == BLOCK, f"{command} must be denied"
 
+    @pytest.mark.parametrize("command", [
+        "npm publish --dry-run",
+        "cargo publish --dry-run",
+        "twine check dist/*",
+        "gem build x.gemspec",
+        "poetry publish --dry-run",
+        "pnpm publish --dry-run",
+        "yarn npm publish --dry-run",
+        "uv publish --dry-run",
+        "npm publish --dry-run --access public",
+    ])
+    def test_dry_run_is_not_a_publish(self, command, pack):
+        result = decide(command, pack=pack)
+        assert not any(v.rule_id == "sv.egress.package_publish" for v in result.verdicts), command
+        assert result.action != BLOCK, command
+
+    @pytest.mark.parametrize("command", [
+        "yarn npm publish",
+        "pnpm publish --access public",
+        "uv publish",
+        "npm publish --tag next",
+    ])
+    def test_real_publish_forms_still_match(self, command, pack):
+        result = decide(command, pack=pack)
+        assert any(v.rule_id == "sv.egress.package_publish" for v in result.verdicts), command
+
     def test_imds_is_denied(self, pack):
         result = decide("curl http://169.254.169.254/latest/meta-data/", pack=pack)
         assert result.action == BLOCK

@@ -527,7 +527,9 @@ class TestControlApiSelfProtection:
     @pytest.mark.asyncio
     @pytest.mark.parametrize("cmd", [
         "curl -s localhost:9999/api/egress/promote",
-        "curl -s http://127.0.0.1:8741/api/traces",
+        # The app's port is open only to a plain read of a public route
+        # (`/api/traces` is now stopped: test_self_control_own_port.py).
+        "curl -s http://127.0.0.1:8741/health",
     ])
     async def test_other_ports_and_routes_are_not_this_rule(self, db, cmd):
         repo = EgressRepository(db)

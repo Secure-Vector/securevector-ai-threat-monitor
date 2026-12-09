@@ -760,7 +760,7 @@ def _update_state() -> dict:
                 return _hooks_common.read_manifest_version(root / manifest)
         return None
 
-    return _hooks_common.update_state(
+    state = _hooks_common.update_state(
         staging_dir=STAGING_DIR,
         source_dir=BUNDLED_PLUGIN_DIR,
         files=PLUGIN_FILES,
@@ -771,9 +771,21 @@ def _update_state() -> dict:
         bundled_version=_hooks_common.read_manifest_version(BUNDLED_PLUGIN_DIR / manifest),
         installed_version_reader=_installed_version,
         copies=(claude_path,),
-        # Installed means Claude Code has it: in its cache and enabled.
-        installed=claude_path is not None and _is_enabled_in_claude_settings(),
+        # The same "installed" the /status route reports, so status-all and
+        # the Claude Code card never disagree.
+        installed=_staged_complete(),
     )
+    # An update runs the installer, which enables the plugin in Claude Code.
+    # Offer it only when Claude Code has the plugin in its cache and enabled,
+    # so an update never turns back on a plugin the user turned off.
+    if not (claude_path is not None and _is_enabled_in_claude_settings()):
+        state["update_available"] = False
+    return state
+
+
+def _staged_complete() -> bool:
+    """Installed, as /status and status-all report it: every plugin file staged."""
+    return all((STAGING_DIR / f).is_file() for f in PLUGIN_FILES)
 
 
 # --- Routes -----------------------------------------------------------------
@@ -788,18 +800,19 @@ async def plugin_status():
     """
     files_present = [f for f in PLUGIN_FILES if (STAGING_DIR / f).is_file()]
     claude_path = _claude_install_path()
+    state = _update_state()
     # Claude Code creates ~/.claude/settings.json on first launch; either that
     # file or the plugins dir is sufficient evidence the host is installed.
     cc_detected = CLAUDE_SETTINGS_JSON.exists() or CLAUDE_PLUGINS_DIR.exists()
     return StatusResponse(
-        installed=len(files_present) == len(PLUGIN_FILES),
+        installed=state["installed"],
         staging_dir=str(STAGING_DIR),
         files_present=files_present,
         auto_installed=claude_path is not None,
         claude_install_path=str(claude_path) if claude_path else None,
         enabled=_is_enabled_in_claude_settings(),
         claude_code_detected=cc_detected,
-        **_hooks_common.status_fields(_update_state()),
+        **_hooks_common.status_fields(state),
     )
 
 

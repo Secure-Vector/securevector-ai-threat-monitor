@@ -74,7 +74,8 @@ const THREAT_SCAN_TEXT_LIMIT = 8000; // bytes — well under /analyze's 100KB ca
 //
 // What's in:
 //   - WebFetch       — page text we just pulled from the web
-//   - Read           — file the agent just read off disk
+//   - WebSearch      — result titles, links and summaries
+//   - Read          — file the agent just read off disk
 //   - Grep           — matched lines from a search
 //   - Every `mcp__*` tool — MCP servers are third-party trust boundaries;
 //                          their responses are the supply-chain inventory
@@ -92,6 +93,7 @@ const THREAT_SCAN_TEXT_LIMIT = 8000; // bytes — well under /analyze's 100KB ca
 // "ok" / a confirmation, not content. Nothing to scan.
 const THREAT_SCAN_RESPONSE_TOOLS = new Set([
   'WebFetch',
+  'WebSearch',
   'Read',
   'Grep',
   'Bash',
@@ -239,6 +241,20 @@ function extractScanTextFromResponse(toolResponse) {
   for (const key of ['text', 'output', 'body', 'result', 'message', 'stdout', 'stderr']) {
     const v = toolResponse[key];
     if (typeof v === 'string' && v.length > 0) parts.push(v);
+  }
+
+  // WebSearch: { results: [ "summary text" | { content: [ {title, url} ] } ] }
+  if (Array.isArray(toolResponse.results)) {
+    for (const r of toolResponse.results) {
+      if (typeof r === 'string') { parts.push(r); continue; }
+      const hits = r && Array.isArray(r.content) ? r.content : [];
+      for (const h of hits) {
+        if (!h || typeof h !== 'object') continue;
+        for (const k of ['title', 'url', 'snippet', 'text']) {
+          if (typeof h[k] === 'string' && h[k].length > 0) parts.push(h[k]);
+        }
+      }
+    }
   }
 
   // Grep-style: { matches: [...] }
@@ -455,6 +471,10 @@ async function audit(event, baseUrl) {
           tool_name: toolName,
           tool_id: toolId,
           scan_target: 'tool_response',
+          // Log only: the app records the detection as tool output and
+          // never marks it blocked. This hook prints nothing, so the
+          // result the agent reads is unchanged.
+          content_origin: 'tool_output',
         },
       });
     }

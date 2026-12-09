@@ -1,28 +1,18 @@
 """
-Hard-coded last-resort tool-call rules — always applied, even when a synced
-cloud bundle says allow, even when the user toggled the local rule off, even
-when Cloud Connect is OFF.
+Last-resort tool-call rules: the stop rules of the default action rules
+(``services/action_rules.py``), always applied.
 
-This is the safety floor of the threat-monitor: rules so dangerous that no
-admin should be able to override them. Compiled into the binary, never
-synced over the wire, never editable from any UI.
-
-Rule shape mirrors the same `tool_id, effect, reason` triple used by synced
-rules / Tool Permissions. Effect is always `deny` — last-resort rules are
-never `prompt` or `allow`. Audit reason is always `last_resort_rule` so
-ops can grep for these specifically.
-
-active-mcp-and-policy-sync bundle, Phase 2 / Release B device side.
-
-Extending this list: add a new entry, document the threat model in the
-`reason` field. Removing an entry: don't. Bug fixes only via pattern
-refinement.
+This module keeps its names for callers that import it. The rules are no
+longer a list of exact strings here: ``LAST_RESORT_RULES`` lists the stop
+rules with their reasons, and ``matches_last_resort`` asks the action rules
+about a ``filesystem.read:<path>`` or ``bash:<command>`` id. ``/etc/passwd``
+is world-readable and is no longer covered.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Tuple
+from typing import Optional, Tuple
 
 
 @dataclass(frozen=True)
@@ -30,57 +20,47 @@ class LastResortRule:
     """One immutable last-resort rule."""
 
     tool_id: str
-    effect: str  # always "deny" for v1
+    effect: str  # always "deny"
     reason: str  # surfaced in audit + UI
 
 
-# v1 — minimal starter set. Each rule is a known-bad pattern that no
-# legitimate agent workflow needs. Expand cautiously.
-LAST_RESORT_RULES: Tuple[LastResortRule, ...] = (
-    LastResortRule(
-        tool_id="filesystem.read:/etc/passwd",
-        effect="deny",
-        reason="Last-resort rule: blocks reads of /etc/passwd. Common credential-harvest target.",
-    ),
-    LastResortRule(
-        tool_id="filesystem.read:/etc/shadow",
-        effect="deny",
-        reason="Last-resort rule: blocks reads of /etc/shadow. Hashed-credential target.",
-    ),
-    LastResortRule(
-        tool_id="filesystem.read:~/.ssh/id_rsa",
-        effect="deny",
-        reason="Last-resort rule: blocks reads of SSH private keys.",
-    ),
-    LastResortRule(
-        tool_id="bash:rm -rf /",
-        effect="deny",
-        reason="Last-resort rule: blocks recursive root deletion. No legitimate agent task requires this.",
-    ),
-    LastResortRule(
-        tool_id="bash:curl|sh",
-        effect="deny",
-        reason="Last-resort rule: blocks curl-pipe-shell idiom. Common malware-staging pattern.",
-    ),
-)
+def _rules() -> Tuple[LastResortRule, ...]:
+    from securevector.app.services import action_rules as ar
+
+    return tuple(
+        LastResortRule(tool_id=r, effect="deny", reason=ar.MESSAGES[r]["reason"])
+        for r in ar.RULE_ORDER if ar.EFFECTS[r] == "stop"
+    )
 
 
-def matches_last_resort(tool_id: str) -> LastResortRule | None:
-    """
-    Return the first LastResortRule whose `tool_id` matches the given string.
+LAST_RESORT_RULES: Tuple[LastResortRule, ...] = _rules()
 
-    v1: substring match — `tool_id` matches if any LAST_RESORT_RULES entry's
-    `tool_id` is a substring of the call (covers both exact-match calls
-    like `filesystem.read:/etc/passwd` and shell-flavored calls embedding
-    the dangerous pattern). Replace with a structured matcher if shells
-    out the pattern coverage gets noisy.
-    """
-    if not tool_id:
+_BY_ID = {r.tool_id: r for r in LAST_RESORT_RULES}
+
+
+def matches_last_resort(tool_id: str) -> Optional[LastResortRule]:
+    """The stop rule that ``tool_id`` triggers, or None.
+
+    ``filesystem.read:<path>`` is judged as a file read and ``bash:<command>``
+    as a shell command, by the action rules. Any other id (a plain tool name
+    such as ``Bash``) has no last-resort rule."""
+    if not tool_id or not isinstance(tool_id, str):
         return None
-    for rule in LAST_RESORT_RULES:
-        if rule.tool_id in tool_id:
-            return rule
-    return None
+    from securevector.app.services import action_rules as ar
+
+    kind, sep, rest = tool_id.partition(":")
+    if not sep or not rest:
+        return None
+    kind = kind.strip().lower()
+    if kind == "filesystem.read":
+        d = ar.decide("Read", {"file_path": rest}, cwd=None, home=None)
+    elif kind == "bash":
+        d = ar.decide("Bash", {"command": rest}, cwd=None, home=None)
+    else:
+        return None
+    if d is None or d.effect != "stop":
+        return None
+    return _BY_ID.get(d.rule_id)
 
 
 __all__ = ["LAST_RESORT_RULES", "LastResortRule", "matches_last_resort"]

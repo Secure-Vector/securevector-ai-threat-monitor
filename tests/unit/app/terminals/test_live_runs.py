@@ -609,7 +609,9 @@ def test_every_add_event_kind_in_the_codebase_is_allowlisted():
     main_kinds = set(kind_re.findall((app_dir / "main.py").read_text(encoding="utf-8")))
     assert main_kinds, "main.py contributed no event kinds; is it still a caller?"
     assert main_kinds <= live_runs.EVENT_KINDS
-    assert found <= live_runs.EVENT_KINDS, found - live_runs.EVENT_KINDS
+    # Local-only kinds (the trail, never the export) are listed apart.
+    allowed = live_runs.EVENT_KINDS | live_runs.LOCAL_EVENT_KINDS
+    assert found <= allowed, found - allowed
 
 
 def test_every_stop_all_origin_is_allowlisted():
@@ -692,3 +694,20 @@ def test_a_stopped_task_travels_as_done_never_stopped_or_none():
     assert payload["exit_code"] == 143
     assert set(live_runs.STATUS_FOR_CLOUD.values()) <= live_runs.STATUSES
     assert "stopped" not in live_runs.STATUSES
+
+
+@pytest.mark.asyncio
+async def test_local_only_kinds_are_never_exported(monkeypatch):
+    """`attach_refused` stays on the local trail: not in the export
+    allowlist, and emit sends nothing for it even when connected."""
+    sent = []
+
+    async def connected():
+        return True
+
+    live_runs.set_sink(lambda payload: sent.append(payload))
+    monkeypatch.setattr(live_runs, "cloud_connected", connected)
+    assert "attach_refused" in live_runs.LOCAL_EVENT_KINDS
+    assert not (live_runs.LOCAL_EVENT_KINDS & live_runs.EVENT_KINDS)
+    assert await live_runs.emit(allowlisted_row(), "attach_refused", origin="process") is False
+    assert sent == []

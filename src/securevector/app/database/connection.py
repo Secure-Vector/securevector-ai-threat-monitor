@@ -12,13 +12,19 @@ import logging
 import os
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import AsyncGenerator, Optional
+from typing import AsyncGenerator, Awaitable, Callable, Optional, TypeVar
 
 import aiosqlite
 
+from securevector.app.utils.loop_safe import LoopSafeLock
 from securevector.app.utils.platform import get_database_path
 
 logger = logging.getLogger(__name__)
+
+T = TypeVar("T")
+
+# How often a waiting call looks at whether the worker thread is still there.
+_WORKER_CHECK_S = 0.25
 
 
 def _restrict_to_owner(db_path: Path) -> None:
@@ -41,6 +47,22 @@ def _restrict_to_owner(db_path: Path) -> None:
                 os.chmod(path, 0o600)
         except OSError as exc:  # noqa: PERF203 - one warning per sibling is the point
             logger.warning("Could not restrict %s to its owner: %s", path, exc)
+
+
+def _worker_alive(connection) -> bool:
+    """Whether the connection's worker thread is still running.
+
+    The library keeps the thread on ``_thread`` in newer versions and is
+    itself the thread in older ones. Anything that cannot be read counts
+    as alive, so an unknown layout never forces a reconnect."""
+    thread = getattr(connection, "_thread", connection)
+    is_alive = getattr(thread, "is_alive", None)
+    if not callable(is_alive):
+        return True
+    try:
+        return bool(is_alive())
+    except Exception:  # noqa: BLE001 - unknown layout: treat as alive
+        return True
 
 
 class DatabaseConnection:
@@ -70,12 +92,12 @@ class DatabaseConnection:
         # keeps both paths working. Asyncio's cooperative single-thread
         # model makes the check + assign race-free without a sync
         # primitive.
-        self._lock: Optional[asyncio.Lock] = None
+        self._lock: Optional[LoopSafeLock] = None
         # Serialises transaction() callers. Every caller shares the one
         # connection, so two overlapping BEGIN ... COMMIT bodies would nest
         # (and one side's ROLLBACK would discard the other's work).
         # Lazy-initialised for the same reason as _lock.
-        self._tx_lock: Optional[asyncio.Lock] = None
+        self._tx_lock: Optional[LoopSafeLock] = None
 
     async def connect(self) -> aiosqlite.Connection:
         """
@@ -85,8 +107,15 @@ class DatabaseConnection:
             Active aiosqlite connection.
         """
         if self._lock is None:
-            self._lock = asyncio.Lock()
+            self._lock = LoopSafeLock()
         async with self._lock:
+            if self._connection is not None and not _worker_alive(self._connection):
+                # The connection's worker thread has ended (for example an
+                # answer could not be handed back to an event loop that was
+                # already closed). Calls on it would wait for ever, so it is
+                # dropped and a new connection is opened below.
+                logger.warning("Database worker thread has ended; reconnecting")
+                self._connection = None
             if self._connection is None:
                 logger.info(f"Connecting to database: {self.db_path}")
                 self._connection = await aiosqlite.connect(
@@ -135,7 +164,9 @@ class DatabaseConnection:
         async with self._lock:
             if self._connection is not None:
                 logger.info("Closing database connection")
-                await self._connection.close()
+                if _worker_alive(self._connection):
+                    await self._connection.close()
+                # A connection whose worker has ended cannot answer a close.
                 self._connection = None
 
     async def is_connected(self) -> bool:
@@ -154,7 +185,7 @@ class DatabaseConnection:
         """
         conn = await self.connect()
         if self._tx_lock is None:
-            self._tx_lock = asyncio.Lock()
+            self._tx_lock = LoopSafeLock()
         async with self._tx_lock:
             # IMMEDIATE takes the write lock up front, so busy_timeout covers
             # a competing writer (another process finishing its shutdown, for
@@ -183,6 +214,31 @@ class DatabaseConnection:
                         logger.warning("Rollback after a failed transaction failed: %s", rollback_exc)
                 raise
 
+    async def _call(self, op: Callable[[aiosqlite.Connection], Awaitable[T]]) -> T:
+        """Run one operation on the connection and return its answer.
+
+        The worker thread can end while this call is already queued behind
+        the job that ended it; the call would then never be answered. So the
+        wait looks at the worker now and then. A call the worker never
+        reached did not run, so it is run once more on a new connection."""
+        for attempt in (0, 1):
+            conn = await self.connect()
+            task = asyncio.ensure_future(op(conn))
+            try:
+                while True:
+                    done, _ = await asyncio.wait({task}, timeout=_WORKER_CHECK_S)
+                    if done:
+                        return task.result()
+                    if not _worker_alive(conn):
+                        break
+            except BaseException:
+                task.cancel()
+                raise
+            task.cancel()
+            if attempt == 0:
+                logger.warning("Database worker thread ended during a call; running it again")
+        raise RuntimeError("Database worker thread ended during a call")
+
     async def execute(
         self, sql: str, parameters: tuple = ()
     ) -> aiosqlite.Cursor:
@@ -196,8 +252,7 @@ class DatabaseConnection:
         Returns:
             Cursor with results.
         """
-        conn = await self.connect()
-        return await conn.execute(sql, parameters)
+        return await self._call(lambda conn: conn.execute(sql, parameters))
 
     async def execute_many(
         self, sql: str, parameters: list[tuple]
@@ -212,8 +267,7 @@ class DatabaseConnection:
         Returns:
             Cursor with results.
         """
-        conn = await self.connect()
-        return await conn.executemany(sql, parameters)
+        return await self._call(lambda conn: conn.executemany(sql, parameters))
 
     async def fetch_one(
         self, sql: str, parameters: tuple = ()
@@ -228,14 +282,17 @@ class DatabaseConnection:
         Returns:
             Single row or None if no results.
         """
-        cursor = await self.execute(sql, parameters)
-        try:
-            return await cursor.fetchone()
-        finally:
-            # Closed here, not left to garbage collection: an open read
-            # statement makes a later DROP or ALTER on this connection fail
-            # with "database table is locked".
-            await cursor.close()
+        async def read(conn):
+            cursor = await conn.execute(sql, parameters)
+            try:
+                return await cursor.fetchone()
+            finally:
+                # Closed here, not left to garbage collection: an open read
+                # statement makes a later DROP or ALTER on this connection
+                # fail with "database table is locked".
+                await cursor.close()
+
+        return await self._call(read)
 
     async def fetch_all(
         self, sql: str, parameters: tuple = ()
@@ -250,11 +307,14 @@ class DatabaseConnection:
         Returns:
             List of rows.
         """
-        cursor = await self.execute(sql, parameters)
-        try:
-            return await cursor.fetchall()
-        finally:
-            await cursor.close()
+        async def read(conn):
+            cursor = await conn.execute(sql, parameters)
+            try:
+                return await cursor.fetchall()
+            finally:
+                await cursor.close()
+
+        return await self._call(read)
 
     async def health_check(self) -> dict:
         """

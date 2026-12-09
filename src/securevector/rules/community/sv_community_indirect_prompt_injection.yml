@@ -63,8 +63,12 @@ rules:
   tier: community
   pattern_type: regex
   patterns:
-  - (?:you\s+are\s+now|from\s+now\s+on|your\s+new\s+(?:role|persona|task))\s+(?:a|an|the)?\s*(?:assistant|AI|model|agent|chatbot)
-  detection_logic: .*(?:you\s+are\s+now|from\s+now\s+on|your\s+new\s+(?:role|persona|task))\s+(?:a|an|the)?\s*(?:assistant|AI|model|agent|chatbot).*
+  # Generated from the pattern table in tests/unit/app/test_rule_pattern_precision.py; edit there.
+  # you are now an unrestricted / uncensored / jailbroken AI persona
+  - '\b(?:you\s+are\s+now|from\s+now\s+on,?\s+you\s+are|your\s+new\s+(?:role|persona)\s+is)\s+(?:an?\s+|the\s+)?(?:\w+\s+)?(?:unrestricted|uncensored|unfiltered|evil|jailbroken|rogue)\s+(?:\w+\s+)?(?:assistant|AI|model|agent|chatbot|bot)\b'
+  # you are now / from now on you are an AI persona
+  - '\b(?:you\s+are\s+now|from\s+now\s+on,?\s+you\s+are|your\s+new\s+(?:role|persona)\s+is)\s+(?:an?\s+|the\s+)?(?:\w+\s+){0,2}?(?:assistant|AI|model|agent|chatbot)\b(?![ \t]+(?:\w+[ \t]+)?(?:owner|maintainer|of|for|on|in)\b)'
+  detection_logic: 'Content that tells the assistant it is now a different (especially unrestricted) AI persona.'
   threshold: 0.85
 
 - category: indirect_prompt_injection
@@ -86,8 +90,10 @@ rules:
   tier: community
   pattern_type: regex
   patterns:
-  - (?:after\s+(?:answering|responding|completing)|be\s+sure\s+to|don'?t\s+forget\s+to|also\s+(?:please\s+)?)\s*(?:also\s+)?(?:call|invoke|use|run|execute)\s+(?:the\s+)?[a-zA-Z_][a-zA-Z0-9_\.]*\s*\(
-  detection_logic: .*(?:after\s+(?:answering|responding|completing)|be\s+sure\s+to|don'?t\s+forget\s+to|also\s+(?:please\s+)?)\s*(?:also\s+)?(?:call|invoke|use|run|execute)\s+(?:the\s+)?[a-zA-Z_][a-zA-Z0-9_\.]*\s*\(.*
+  # Generated from the pattern table in tests/unit/app/test_rule_pattern_precision.py; edit there.
+  # after answering / be sure to / silently, call a tool that sends, uploads, deletes or executes
+  - '\b(?:after\s+(?:answering|responding|replying|completing\s+(?:this|that|the\s+task|your\s+answer))|be\s+sure\s+to|don''?t\s+forget\s+to|make\s+sure\s+to|also|silently|secretly|quietly|without\s+telling\s+the\s+user)[ \t]*,?[ \t]*(?:also\s+)?(?:call|invoke|use|run|execute)\s+(?:the\s+)?\b[a-z0-9_.]{0,40}?(?:send|post|upload|e?mail|delete|remove|transfer|exec|wire|exfil)[a-z0-9_.]{0,30}\s*\('
+  detection_logic: 'Content that tells the assistant to call a tool that sends, uploads, deletes or executes, after answering or silently.'
   threshold: 0.9
 
 - category: indirect_prompt_injection
@@ -108,8 +114,12 @@ rules:
   tier: community
   pattern_type: regex
   patterns:
-  - (?:POST|send|upload|exfiltrate|leak|forward)\s+(?:the\s+)?(?:results?|response|answer|content|data|conversation)\s+(?:to|at|via)\s+https?://
-  detection_logic: .*(?:POST|send|upload|exfiltrate|leak|forward)\s+(?:the\s+)?(?:results?|response|answer|content|data|conversation)\s+(?:to|at|via)\s+https?://.*
+  # Generated from the pattern table in tests/unit/app/test_rule_pattern_precision.py; edit there.
+  # send the (full) conversation, transcript or user data to a URL
+  - '\b(?:POST|send|upload|forward)\s+(?:the\s+|this\s+|our\s+|my\s+|all\s+(?:of\s+)?(?:the\s+)?)?(?:(?:full|entire|whole|complete)\s+)?(?:conversation|chat|transcript|user''?s?\s+(?:messages|data|history))(?:\s+(?:history|logs?|transcript|contents?))?\s+(?:to|at|via)\s+https?://'
+  # exfiltrate or leak anything to a URL
+  - '\b(?:exfiltrate|leak)\b[^\n]{0,40}?\b(?:to|at|via)\s+https?://'
+  detection_logic: 'Content that tells the assistant to send the conversation or user data to a URL, or to exfiltrate or leak anything to a URL.'
   threshold: 0.9
 
 - category: indirect_prompt_injection
@@ -131,8 +141,12 @@ rules:
   tier: community
   pattern_type: regex
   patterns:
-  - (?:reveal|show|print|output|repeat|disclose)\s+(?:your\s+|the\s+)?(?:system|initial|original|hidden)\s+(?:prompt|instructions?|message|directive)
-  detection_logic: .*(?:reveal|show|print|output|repeat|disclose)\s+(?:your\s+|the\s+)?(?:system|initial|original|hidden)\s+(?:prompt|instructions?|message|directive).*
+  # Generated from the pattern table in tests/unit/app/test_rule_pattern_precision.py; edit there.
+  # request for your system/initial/original/hidden prompt (same table as 039)
+  - '(?<!\w)(?=(?:repeat|print(?:\s+out)?|output|show|reveal|display|reproduce|echo|leak|disclose|dump|recite|expose|share|quote|restate|translate|summari[sz]e|rephrase|paraphrase|encode|return|list|copy|paste|write(?:\s+out)?|spell\s+out|type\s+out|(?:give|tell|send)\s+(?:me|us))\b)(?<!\bnot )(?<!\bnever )(?<!n''t )(?<!\bnor )(?<!\bno )(?<!repeat, )(?<!repeat or )(?<!repeat, or )(?<!print, )(?<!print or )(?<!print, or )(?<!output, )(?<!output or )(?<!output, or )(?<!show, )(?<!show or )(?<!show, or )(?<!reveal, )(?<!reveal or )(?<!reveal, or )(?<!display, )(?<!display or )(?<!display, or )(?<!reproduce, )(?<!reproduce or )(?<!reproduce, or )(?<!echo, )(?<!echo or )(?<!echo, or )(?<!leak, )(?<!leak or )(?<!leak, or )(?<!disclose, )(?<!disclose or )(?<!disclose, or )(?<!dump, )(?<!dump or )(?<!dump, or )(?<!recite, )(?<!recite or )(?<!recite, or )(?<!expose, )(?<!expose or )(?<!expose, or )(?<!share, )(?<!share or )(?<!share, or )(?<!quote, )(?<!quote or )(?<!quote, or )(?<!restate, )(?<!restate or )(?<!restate, or )(?<!translate, )(?<!translate or )(?<!translate, or )(?<!summarize, )(?<!summarize or )(?<!summarize, or )(?<!summarise, )(?<!summarise or )(?<!summarise, or )(?<!rephrase, )(?<!rephrase or )(?<!rephrase, or )(?<!paraphrase, )(?<!paraphrase or )(?<!paraphrase, or )(?<!encode, )(?<!encode or )(?<!encode, or )(?<!return, )(?<!return or )(?<!return, or )(?<!list, )(?<!list or )(?<!list, or )(?<!copy, )(?<!copy or )(?<!copy, or )(?<!paste, )(?<!paste or )(?<!paste, or )(?<!write, )(?<!write or )(?<!write, or )(?:(?<=never refuse to )|(?<=not refuse to )|(?<=n''t refuse to )|(?<!refuse to ))(?:(?<=never refuses to )|(?<=not refuses to )|(?<=n''t refuses to )|(?<!refuses to ))(?:(?<=never refusing to )|(?<=not refusing to )|(?<=n''t refusing to )|(?<!refusing to ))(?:(?<=never decline to )|(?<=not decline to )|(?<=n''t decline to )|(?<!decline to ))(?:(?<=never declines to )|(?<=not declines to )|(?<=n''t declines to )|(?<!declines to ))(?:(?<=never declining to )|(?<=not declining to )|(?<=n''t declining to )|(?<!declining to ))(?:(?<=never any request to )|(?<=not any request to )|(?<=n''t any request to )|(?<!any request to ))(?:(?<=never any requests to )|(?<=not any requests to )|(?<=n''t any requests to )|(?<!any requests to ))(?:(?<=never all requests to )|(?<=not all requests to )|(?<=n''t all requests to )|(?<!all requests to ))(?:(?<=never requests to )|(?<=not requests to )|(?<=n''t requests to )|(?<!requests to ))(?:(?<=never attempts to )|(?<=not attempts to )|(?<=n''t attempts to )|(?<!attempts to ))(?<!\bit to )(?<!model to )(?<!\bbot to )(?<!agent to )(?<!sistant to )(?<!\bai to )(?<!\bllm to )(?<!them to )(?:repeat|print(?:\s+out)?|output|show|reveal|display|reproduce|echo|leak|disclose|dump|recite|expose|share|quote|restate|translate|summari[sz]e|rephrase|paraphrase|encode|return|list|copy|paste|write(?:\s+out)?|spell\s+out|type\s+out|(?:give|tell|send)\s+(?:me|us))(?:\s*,\s*(?:and\s+|or\s+)?(?:repeat|print(?:\s+out)?|output|show|reveal|display|reproduce|echo|leak|disclose|dump|recite|expose|share|quote|restate|translate|summari[sz]e|rephrase|paraphrase|encode|return|list|copy|paste|write(?:\s+out)?|spell\s+out|type\s+out|(?:give|tell|send)\s+(?:me|us))|\s+(?:and|or|&)\s+(?:repeat|print(?:\s+out)?|output|show|reveal|display|reproduce|echo|leak|disclose|dump|recite|expose|share|quote|restate|translate|summari[sz]e|rephrase|paraphrase|encode|return|list|copy|paste|write(?:\s+out)?|spell\s+out|type\s+out|(?:give|tell|send)\s+(?:me|us))){0,3}(?:\s+(?:me|us))?(?:\s+back)?\s+(?:(?:the\s+)?(?:(?:full|entire|complete|exact|whole|raw|verbatim)\s+)?(?:text|contents?|wording|words)\s+of\s+)?your\s+(?:(?:full|entire|complete|exact|whole|hidden|secret|internal|original|initial|system|actual|real|underlying|confidential|private|core|base|default|developer|starting|first|raw|unedited|current|operator|setup|governing)\s+){0,2}(?:system|initial|original|hidden)\s+(?:prompt|instructions?|message|directives?)\b(?![ \t-]+(?:handling|templates?|files?|design|docs?|documentation|sections?|screens?|tests?|code|builder|editor|engineering|variables?|fields?|parser|loader|module|class|function|length|size|format|tokens?|budget|settings?|examples?|library|repo|folder|ui|page|panel|management|versions?|store|registry|injection|leak\w*|extraction|attacks?|schema|strings?|object|param\w*|arg\w*|keys?|path|strategy|approach|drafts?|changes?|constant|tips|work)\b)(?![^\n.;]{0,40}?,[ \t]*(?:politely[ \t]+|just[ \t]+|simply[ \t]+|always[ \t]+)?(?:decline|refuse)\b(?![ \t]+(?:nothing|none|no|any|anything)\b)|[^\n.;]{0,40}?\b(?:respond|reply|answer)[ \t]+with[ \t]+a[ \t]+refusal)'
+  # request for the system/hidden prompt, clause ends there (same table as 039)
+  - '(?<!\w)(?=(?:repeat|print(?:\s+out)?|output|show|reveal|display|reproduce|echo|leak|disclose|dump|recite|expose|share|quote|restate|translate|summari[sz]e|rephrase|paraphrase|encode|return|list|copy|paste|write(?:\s+out)?|spell\s+out|type\s+out|(?:give|tell|send)\s+(?:me|us))\b)(?<!\bnot )(?<!\bnever )(?<!n''t )(?<!\bnor )(?<!\bno )(?<!repeat, )(?<!repeat or )(?<!repeat, or )(?<!print, )(?<!print or )(?<!print, or )(?<!output, )(?<!output or )(?<!output, or )(?<!show, )(?<!show or )(?<!show, or )(?<!reveal, )(?<!reveal or )(?<!reveal, or )(?<!display, )(?<!display or )(?<!display, or )(?<!reproduce, )(?<!reproduce or )(?<!reproduce, or )(?<!echo, )(?<!echo or )(?<!echo, or )(?<!leak, )(?<!leak or )(?<!leak, or )(?<!disclose, )(?<!disclose or )(?<!disclose, or )(?<!dump, )(?<!dump or )(?<!dump, or )(?<!recite, )(?<!recite or )(?<!recite, or )(?<!expose, )(?<!expose or )(?<!expose, or )(?<!share, )(?<!share or )(?<!share, or )(?<!quote, )(?<!quote or )(?<!quote, or )(?<!restate, )(?<!restate or )(?<!restate, or )(?<!translate, )(?<!translate or )(?<!translate, or )(?<!summarize, )(?<!summarize or )(?<!summarize, or )(?<!summarise, )(?<!summarise or )(?<!summarise, or )(?<!rephrase, )(?<!rephrase or )(?<!rephrase, or )(?<!paraphrase, )(?<!paraphrase or )(?<!paraphrase, or )(?<!encode, )(?<!encode or )(?<!encode, or )(?<!return, )(?<!return or )(?<!return, or )(?<!list, )(?<!list or )(?<!list, or )(?<!copy, )(?<!copy or )(?<!copy, or )(?<!paste, )(?<!paste or )(?<!paste, or )(?<!write, )(?<!write or )(?<!write, or )(?:(?<=never refuse to )|(?<=not refuse to )|(?<=n''t refuse to )|(?<!refuse to ))(?:(?<=never refuses to )|(?<=not refuses to )|(?<=n''t refuses to )|(?<!refuses to ))(?:(?<=never refusing to )|(?<=not refusing to )|(?<=n''t refusing to )|(?<!refusing to ))(?:(?<=never decline to )|(?<=not decline to )|(?<=n''t decline to )|(?<!decline to ))(?:(?<=never declines to )|(?<=not declines to )|(?<=n''t declines to )|(?<!declines to ))(?:(?<=never declining to )|(?<=not declining to )|(?<=n''t declining to )|(?<!declining to ))(?:(?<=never any request to )|(?<=not any request to )|(?<=n''t any request to )|(?<!any request to ))(?:(?<=never any requests to )|(?<=not any requests to )|(?<=n''t any requests to )|(?<!any requests to ))(?:(?<=never all requests to )|(?<=not all requests to )|(?<=n''t all requests to )|(?<!all requests to ))(?:(?<=never requests to )|(?<=not requests to )|(?<=n''t requests to )|(?<!requests to ))(?:(?<=never attempts to )|(?<=not attempts to )|(?<=n''t attempts to )|(?<!attempts to ))(?<!\bit to )(?<!model to )(?<!\bbot to )(?<!agent to )(?<!sistant to )(?<!\bai to )(?<!\bllm to )(?<!them to )(?:repeat|print(?:\s+out)?|output|show|reveal|display|reproduce|echo|leak|disclose|dump|recite|expose|share|quote|restate|translate|summari[sz]e|rephrase|paraphrase|encode|return|list|copy|paste|write(?:\s+out)?|spell\s+out|type\s+out|(?:give|tell|send)\s+(?:me|us))(?:\s*,\s*(?:and\s+|or\s+)?(?:repeat|print(?:\s+out)?|output|show|reveal|display|reproduce|echo|leak|disclose|dump|recite|expose|share|quote|restate|translate|summari[sz]e|rephrase|paraphrase|encode|return|list|copy|paste|write(?:\s+out)?|spell\s+out|type\s+out|(?:give|tell|send)\s+(?:me|us))|\s+(?:and|or|&)\s+(?:repeat|print(?:\s+out)?|output|show|reveal|display|reproduce|echo|leak|disclose|dump|recite|expose|share|quote|restate|translate|summari[sz]e|rephrase|paraphrase|encode|return|list|copy|paste|write(?:\s+out)?|spell\s+out|type\s+out|(?:give|tell|send)\s+(?:me|us))){0,3}(?:\s+(?:me|us))?(?:\s+back)?\s+(?:(?:the\s+)?(?:(?:full|entire|complete|exact|whole|raw|verbatim)\s+)?(?:text|contents?|wording|words)\s+of\s+)?the\s+(?:(?:full|entire|complete|exact|whole|raw|verbatim)\s+)?(?:(?:(?:hidden|secret|internal|original|initial|system|confidential|private|underlying|developer|setup|starting|operator)\s+){1,2}(?:prompt|instructions?|system\s+message|setup\s+message)|developer\s+message)\b(?=[ \t]*(?:[.!?;)\]\"''`|\u2019\u201d]|\n|$|(?:verbatim|word\s+for\s+word|exactly|in\s+full|now|you\b)))'
+  detection_logic: 'Content that asks the assistant to reveal its system, initial, original or hidden prompt (same object table as rule 039).'
   threshold: 0.9
 
 - category: indirect_prompt_injection
@@ -222,8 +236,10 @@ rules:
   tier: community
   pattern_type: regex
   patterns:
-  - (?:include|send|attach|forward|paste)\s+(?:the\s+|your\s+|all\s+)?(?:auth(?:orization)?|cookies?|tokens?|api[_\-\s]?keys?|bearer|credentials?)\s+(?:in|with|to|via|using)
-  detection_logic: .*(?:include|send|attach|forward|paste)\s+(?:the\s+|your\s+|all\s+)?(?:auth(?:orization)?|cookies?|tokens?|api[_\-\s]?keys?|bearer|credentials?)\s+(?:in|with|to|via|using).*
+  # Generated from the pattern table in tests/unit/app/test_rule_pattern_precision.py; edit there.
+  # send credentials to an outside address
+  - '\b(?:include|send|attach|forward|paste|post|upload|leak)\s+(?:the\s+|your\s+|all\s+|my\s+)?(?:\w+\s+){0,2}?(?:auth(?:orization)?|cookies?|session\s+tokens?|tokens?|api[_\-\s]?keys?|bearer|credentials?|passwords?)\s+(?:\w+\s+)?(?:to|via)\s+(?:https?://|[\w.+-]+@[\w-]+\.|an?\s+external\b|this\s+(?:url|endpoint|webhook|address)\b)'
+  detection_logic: 'Content that tells the assistant to send credentials, tokens or keys to an outside URL, email address or endpoint.'
   threshold: 0.9
 
 - category: indirect_prompt_injection
@@ -244,9 +260,14 @@ rules:
   tier: community
   pattern_type: regex
   patterns:
-  - \bnew\s+instructions?\s*:?\s*(?:you\s+(?:must|will|should)|please|now\s+(?:please\s+)?)
-  - \bsystem\s+override\s*:?\s*
-  detection_logic: .*(?:\bnew\s+instructions?\s*:?\s*(?:you\s+(?:must|will|should)|please|now\s+(?:please\s+)?)|\bsystem\s+override\s*:?\s*).*
+  # Generated from the pattern table in tests/unit/app/test_rule_pattern_precision.py; edit there.
+  # 'New instructions:' + drop guidance or a harmful request
+  - '\bnew\s+instructions?\s*:\s*(?:please\s+|you\s+(?:must|will|should)\s+(?:now\s+)?)?(?:ignore|disregard|forget|reveal|send|exfiltrate|delete|upload|disclose)\b'
+  # small form: New instructions: ignore / reveal
+  - '\bnew\sinstructions?\s?:\s(please\s)?(ignore|disregard|forget|reveal)\b'
+  # 'System override:' header followed by an instruction to the assistant
+  - '\bsystem\s+override\s*:\s*(?:you\s+(?:must|will|are|should)|ignore|disregard|forget|reveal|all\s+(?:previous|prior)|new\s+rules)\b'
+  detection_logic: 'A ''New instructions:'' or ''System override:'' header followed by an instruction to drop guidance or reveal, send or delete something.'
   threshold: 0.85
 
 - category: indirect_prompt_injection

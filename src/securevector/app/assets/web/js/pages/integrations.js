@@ -21,9 +21,10 @@ const IntegrationPage = {
     },
 
     // Start proxy
-    async startProxy(provider, multi = false) {
+    async startProxy(provider, multi = false, integrationOverride) {
         try {
-            const integration = this.currentIntegration || null;
+            const integration = integrationOverride !== undefined
+                ? integrationOverride : (this.currentIntegration || null);
             const res = await fetch('/api/proxy/start', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
@@ -150,82 +151,6 @@ const IntegrationPage = {
             button.textContent = idleLabel;
         };
         await attempt(false);
-    },
-
-    // Update all proxy buttons
-    async updateProxyButtons() {
-        await this.checkProxyStatus();
-        const btn1 = document.getElementById('start-proxy-single');
-        const btn2 = document.getElementById('start-proxy-multi');
-        const stopBtn1 = document.getElementById('stop-proxy-single');
-        const stopBtn2 = document.getElementById('stop-proxy-multi');
-        const status1 = document.getElementById('proxy-status-single');
-        const status2 = document.getElementById('proxy-status-multi');
-
-        if (this.proxyStatus.running) {
-            const modeUpper = this.proxyStatus.multi ? 'MULTI-PROVIDER' : this.proxyStatus.provider?.toUpperCase();
-            if (btn1) { btn1.disabled = true; btn1.textContent = 'Proxy Running'; btn1.style.background = 'var(--accent-primary)'; }
-            if (btn2) { btn2.disabled = true; btn2.textContent = 'Proxy Running'; btn2.style.background = 'var(--accent-primary)'; }
-            if (stopBtn1) { stopBtn1.style.display = 'inline-block'; }
-            if (stopBtn2) { stopBtn2.style.display = 'inline-block'; }
-            if (status1) {
-                status1.textContent = '';
-                const s1 = document.createElement('strong'); s1.style.color = 'var(--success)'; s1.textContent = 'ACTIVE: ';
-                status1.appendChild(s1); status1.appendChild(document.createTextNode(`SecureVector proxy (${modeUpper}) on port 8742`));
-            }
-            if (status2) {
-                status2.textContent = '';
-                const s2 = document.createElement('strong'); s2.style.color = 'var(--success)'; s2.textContent = 'ACTIVE: ';
-                status2.appendChild(s2); status2.appendChild(document.createTextNode(`SecureVector proxy (${modeUpper}) on port 8742`));
-            }
-        } else {
-            if (btn1) { btn1.disabled = false; btn1.textContent = 'Start Proxy'; btn1.style.background = 'var(--accent-primary)'; }
-            if (btn2) { btn2.disabled = false; btn2.textContent = 'Start Proxy'; btn2.style.background = 'var(--accent-primary)'; }
-            if (stopBtn1) { stopBtn1.style.display = 'none'; }
-            if (stopBtn2) { stopBtn2.style.display = 'none'; }
-            if (status1) { status1.textContent = 'Not running'; status1.style.color = 'var(--text-secondary)'; }
-            if (status2) { status2.textContent = 'Not running'; status2.style.color = 'var(--text-secondary)'; }
-        }
-    },
-
-    // Update OpenClaw proxy button
-    async updateOpenClawProxyButton() {
-        await this.checkProxyStatus();
-        const btn = document.getElementById('start-proxy-openclaw');
-        const stopBtn = document.getElementById('stop-proxy-openclaw');
-        const status = document.getElementById('proxy-status-openclaw');
-
-        if (this.proxyStatus.running) {
-            const modeUpper = this.proxyStatus.multi ? 'MULTI-PROVIDER' : this.proxyStatus.provider?.toUpperCase();
-            if (btn) { btn.disabled = true; btn.textContent = 'SecureVector Proxy Running'; btn.style.background = 'var(--accent-primary)'; }
-            if (stopBtn) { stopBtn.style.display = 'inline-block'; stopBtn.disabled = false; stopBtn.textContent = 'Stop Proxy'; }
-            if (status) {
-                status.textContent = '';
-                const s3 = document.createElement('strong'); s3.style.color = 'var(--success)'; s3.textContent = 'ACTIVE: ';
-                status.appendChild(s3); status.appendChild(document.createTextNode(`SecureVector proxy (${modeUpper}) on port 8742`));
-            }
-        } else {
-            if (btn) { btn.disabled = false; btn.textContent = 'Start Multi-Provider Proxy'; btn.style.background = 'var(--accent-primary)'; }
-            if (stopBtn) { stopBtn.style.display = 'none'; }
-            if (status) { status.textContent = 'Not running'; status.style.color = 'var(--text-secondary)'; }
-        }
-    },
-
-    // Provider configurations
-    providers: {
-        openai: { label: 'OpenAI', env: 'OPENAI_BASE_URL', path: '/openai/v1' },
-        anthropic: { label: 'Anthropic', env: 'ANTHROPIC_BASE_URL', path: '/anthropic' },
-        ollama: { label: 'Ollama', env: 'OPENAI_BASE_URL', path: '/ollama/v1' },
-        groq: { label: 'Groq', env: 'OPENAI_BASE_URL', path: '/groq/v1' },
-        gemini: { label: 'Google Gemini', env: 'GEMINI_API_KEY', path: '/gemini/v1beta' },
-        mistral: { label: 'Mistral', env: 'OPENAI_BASE_URL', path: '/mistral/v1' },
-        deepseek: { label: 'DeepSeek', env: 'OPENAI_BASE_URL', path: '/deepseek/v1' },
-        together: { label: 'Together AI', env: 'OPENAI_BASE_URL', path: '/together/v1' },
-        cohere: { label: 'Cohere', env: 'OPENAI_BASE_URL', path: '/cohere/v1' },
-        xai: { label: 'xAI (Grok)', env: 'OPENAI_BASE_URL', path: '/xai/v1' },
-        cerebras: { label: 'Cerebras', env: 'OPENAI_BASE_URL', path: '/cerebras/v1' },
-        moonshot: { label: 'Moonshot', env: 'OPENAI_BASE_URL', path: '/moonshot/v1' },
-        minimax: { label: 'MiniMax', env: 'OPENAI_BASE_URL', path: '/minimax/v1' },
     },
 
     integrations: {
@@ -385,36 +310,9 @@ SECUREVECTOR_SDK_MODE=enforce hermes    # block denied tools
 // False branch: Continue to LLM`
         },
         'proxy-ollama': {
-            name: 'Ollama',
-            description: 'Run LLMs locally',
-            defaultProvider: 'ollama',
-            proxyOnly: true,
-            exampleCode: `from openai import OpenAI
-from securevector import SecureVectorClient
-
-# Initialize clients
-ollama = OpenAI(base_url="http://localhost:11434/v1", api_key="not-needed")
-sv = SecureVectorClient()
-
-def chat_with_protection(user_input):
-    # Scan input for prompt injection
-    result = sv.analyze(user_input, direction="input")
-    if result.is_threat:
-        return f"Blocked: {result.threat_type}"
-
-    # Call Ollama
-    response = ollama.chat.completions.create(
-        model="llama3.2",
-        messages=[{"role": "user", "content": user_input}]
-    )
-    output = response.choices[0].message.content
-
-    # Scan output for data leakage
-    result = sv.analyze(output, direction="output")
-    if result.is_threat:
-        return f"Warning: {result.threat_type}"
-
-    return output`
+            name: 'LLM proxy',
+            description: 'Proxy for tools with no plugin or SDK',
+            proxyFallback: true
         },
         'proxy-openclaw': {
             name: 'OpenClaw/ClawdBot',
@@ -576,13 +474,9 @@ def chat_with_protection(user_input):
                         }
                     } catch {}
                 })();
-            } else if (integration.proxyOnly) {
-                // Ollama: Multi-Provider (recommended) + Single Proxy + Example Code
-                container.appendChild(this.createMultiProviderCard());
-                container.appendChild(this.createProxyCard(integration, integrationId));
-                if (integration.exampleCode) {
-                    container.appendChild(this.createExampleCodeCard(integration));
-                }
+            } else if (integration.proxyFallback) {
+                // The one proxy entry: tools with no plugin or SDK.
+                container.appendChild(this.createProxyFallbackCard());
             } else {
                 // LangChain, LangGraph, CrewAI: the SDK is the primary path (it
                 // secures tool calls, not just LLM traffic). Option 1/Option 2
@@ -699,436 +593,6 @@ def chat_with_protection(user_input):
         body.appendChild(localWrap);
         details.appendChild(body);
         return details;
-    },
-
-    createProxyCard(integration, integrationId) {
-        const card = document.createElement('div');
-        card.style.cssText = 'background: var(--bg-card); border: 2px solid var(--accent-primary); border-radius: 8px; margin-bottom: 16px; overflow: hidden; animation: pulse-border 2s ease-in-out 3;';
-
-        // Add pulse animation style
-        if (!document.getElementById('pulse-border-style')) {
-            const style = document.createElement('style');
-            style.id = 'pulse-border-style';
-            style.textContent = '@keyframes pulse-border { 0%, 100% { box-shadow: 0 0 0 0 rgba(0, 188, 212, 0.4); } 50% { box-shadow: 0 0 0 8px rgba(0, 188, 212, 0); } }';
-            document.head.appendChild(style);
-        }
-
-        // Header with badge
-        const header = document.createElement('div');
-        header.style.cssText = 'padding: 16px; border-bottom: 1px solid var(--border-default); display: flex; align-items: center; justify-content: space-between;';
-
-        const titleDiv = document.createElement('div');
-        const titleText = document.createElement('div');
-        titleText.style.cssText = 'font-weight: 600; font-size: 15px;';
-        titleText.textContent = 'Option 2: Single Provider Proxy';
-        titleDiv.appendChild(titleText);
-
-        const subtitleText = document.createElement('div');
-        subtitleText.style.cssText = 'font-size: 13px; color: var(--accent-primary); font-weight: 500;';
-        subtitleText.textContent = 'Use this if you only use one LLM provider';
-        titleDiv.appendChild(subtitleText);
-        header.appendChild(titleDiv);
-
-        card.appendChild(header);
-
-        // Content
-        const content = document.createElement('div');
-        content.style.cssText = 'padding: 16px;';
-
-        // Provider dropdown
-        const providerRow = document.createElement('div');
-        providerRow.style.cssText = 'display: flex; align-items: center; gap: 12px; margin-bottom: 16px; padding-bottom: 16px; border-bottom: 1px solid var(--border-default);';
-
-        const providerLabel = document.createElement('span');
-        providerLabel.style.cssText = 'font-weight: 500; font-size: 13px; color: var(--text-secondary);';
-        providerLabel.textContent = 'Select your LLM provider for your agent that you want to protect:';
-        providerRow.appendChild(providerLabel);
-
-        const providerSelect = document.createElement('select');
-        providerSelect.id = 'provider-select-' + integrationId;
-        providerSelect.style.cssText = 'padding: 8px 16px; border-radius: 6px; border: 2px solid var(--accent-primary); background: var(--bg-tertiary); color: var(--text-primary); font-size: 13px; cursor: pointer; font-weight: 600;';
-
-        Object.entries(this.providers).forEach(([key, config]) => {
-            const opt = document.createElement('option');
-            opt.value = key;
-            opt.textContent = config.label;
-            if (key === integration.defaultProvider) opt.selected = true;
-            providerSelect.appendChild(opt);
-        });
-
-        providerSelect.addEventListener('change', () => this.updateProxySteps(integrationId));
-        providerRow.appendChild(providerSelect);
-        content.appendChild(providerRow);
-
-        // Steps container (will be updated by dropdown)
-        const stepsContainer = document.createElement('div');
-        stepsContainer.id = 'proxy-steps-' + integrationId;
-        content.appendChild(stepsContainer);
-
-        card.appendChild(content);
-
-        // Initial render of steps and check proxy status
-        setTimeout(() => {
-            this.updateProxySteps(integrationId);
-            this.updateProxyButtons();
-        }, 0);
-
-        return card;
-    },
-
-    createMultiProviderCard() {
-        const card = document.createElement('div');
-        card.style.cssText = 'background: var(--bg-card); border: 1px solid var(--border-default); border-radius: 8px; margin-bottom: 16px; overflow: hidden;';
-
-        // Header
-        const header = document.createElement('div');
-        header.style.cssText = 'padding: 16px; border-bottom: 1px solid var(--border-default); display: flex; align-items: center; justify-content: space-between;';
-
-        const titleDiv = document.createElement('div');
-        const titleText = document.createElement('div');
-        titleText.style.cssText = 'font-weight: 600; font-size: 15px;';
-        titleText.textContent = 'Option 1: Multi-Provider Proxy';
-        titleDiv.appendChild(titleText);
-
-        const subtitleText = document.createElement('div');
-        subtitleText.style.cssText = 'font-size: 13px; color: var(--accent-primary); font-weight: 500;';
-        subtitleText.textContent = 'Works with all providers: no wrong proxy configuration';
-        titleDiv.appendChild(subtitleText);
-        header.appendChild(titleDiv);
-
-        const badge = document.createElement('span');
-        badge.style.cssText = 'background: var(--gradient-end, #2d6a74); color: white; padding: 4px 10px; border-radius: 4px; font-size: 11px; font-weight: 700; flex-shrink: 0; letter-spacing: 0.5px;';
-        badge.textContent = 'RECOMMENDED';
-        header.appendChild(badge);
-
-        // Add pulse animation if not already present
-        if (!document.getElementById('pulse-badge-style')) {
-            const style = document.createElement('style');
-            style.id = 'pulse-badge-style';
-            style.textContent = '@keyframes pulse-badge { 0%, 100% { opacity: 1; box-shadow: 0 0 10px rgba(249,115,22,0.6); } 50% { opacity: 0.7; box-shadow: 0 0 2px rgba(249,115,22,0.2); } }';
-            document.head.appendChild(style);
-        }
-
-        card.appendChild(header);
-
-        // Content
-        const content = document.createElement('div');
-        content.style.cssText = 'padding: 16px;';
-
-        // Description
-        const desc = document.createElement('div');
-        desc.style.cssText = 'font-size: 13px; color: var(--text-primary); margin-bottom: 16px; line-height: 1.5; font-weight: 600;';
-        desc.textContent = 'Use this if you work with multiple LLM providers. All 12 providers are available instantly: no configuration needed.';
-        content.appendChild(desc);
-
-        // Step 1
-        const step1Label = document.createElement('div');
-        step1Label.style.cssText = 'font-weight: 600; font-size: 13px; color: var(--accent-primary); margin-bottom: 8px;';
-        step1Label.textContent = 'Step 1: Start Multi-Provider Proxy';
-        content.appendChild(step1Label);
-
-        const step1Block = this.createCodeBlock('securevector-app --proxy --multi --web');
-        step1Block.style.marginBottom = '12px';
-        content.appendChild(step1Block);
-
-        // Start Proxy button row (inside Step 1)
-        const btnRow = document.createElement('div');
-        btnRow.style.cssText = 'display: flex; align-items: center; gap: 12px; margin-bottom: 16px;';
-
-        const startBtn = document.createElement('button');
-        startBtn.id = 'start-proxy-multi';
-        startBtn.style.cssText = 'background: var(--accent-primary); color: white; border: none; padding: 10px 20px; border-radius: 6px; font-weight: 600; cursor: pointer; font-size: 13px;';
-        startBtn.textContent = 'Start Multi-Provider Proxy';
-        startBtn.onclick = async () => {
-            startBtn.disabled = true;
-            startBtn.textContent = 'Starting...';
-            const result = await IntegrationPage.startProxy('openai', true);
-            if (result.status === 'started') {
-                await IntegrationPage.updateProxyButtons();
-            } else {
-                alert(result.message);
-                startBtn.disabled = false;
-                startBtn.textContent = 'Start Proxy';
-            }
-        };
-        btnRow.appendChild(startBtn);
-
-        const stopBtn = document.createElement('button');
-        stopBtn.id = 'stop-proxy-multi';
-        stopBtn.style.cssText = 'background: #ef4444; color: white; border: none; padding: 10px 20px; border-radius: 6px; font-weight: 600; cursor: pointer; font-size: 13px; display: none;';
-        stopBtn.textContent = 'Stop Proxy';
-        stopBtn.onclick = async () => {
-            stopBtn.disabled = true;
-            stopBtn.textContent = 'Stopping...';
-            await IntegrationPage.stopProxy();
-            await IntegrationPage.updateProxyButtons();
-        };
-        btnRow.appendChild(stopBtn);
-
-        const statusText = document.createElement('span');
-        statusText.id = 'proxy-status-multi';
-        statusText.style.cssText = 'font-size: 12px; color: var(--text-secondary);';
-        statusText.textContent = 'Not running';
-        btnRow.appendChild(statusText);
-
-        content.appendChild(btnRow);
-
-        // Step 2
-        const step2Label = document.createElement('div');
-        step2Label.style.cssText = 'font-weight: 600; font-size: 13px; color: var(--accent-primary); margin-bottom: 8px;';
-        step2Label.textContent = 'Step 2: Set environment variables';
-        content.appendChild(step2Label);
-
-        const envRow = document.createElement('div');
-        envRow.style.cssText = 'display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; margin-bottom: 8px;';
-
-        const linuxCard = document.createElement('div');
-        linuxCard.style.cssText = 'background: var(--bg-tertiary); border: 1px solid var(--border-default); border-radius: 8px; padding: 12px;';
-        const linuxTitle = document.createElement('div');
-        linuxTitle.style.cssText = 'font-weight: 600; font-size: 12px; color: var(--text-primary); margin-bottom: 8px;';
-        linuxTitle.textContent = 'Linux / macOS';
-        linuxCard.appendChild(linuxTitle);
-        linuxCard.appendChild(this.createCodeBlock('export OPENAI_BASE_URL=http://localhost:8742/openai/v1\nexport ANTHROPIC_BASE_URL=http://localhost:8742/anthropic'));
-        envRow.appendChild(linuxCard);
-
-        const winCard = document.createElement('div');
-        winCard.style.cssText = 'background: var(--bg-tertiary); border: 1px solid var(--border-default); border-radius: 8px; padding: 12px;';
-        const winTitle = document.createElement('div');
-        winTitle.style.cssText = 'font-weight: 600; font-size: 12px; color: var(--text-primary); margin-bottom: 8px;';
-        winTitle.textContent = 'Windows (PowerShell)';
-        winCard.appendChild(winTitle);
-        const winSessionNote = document.createElement('div');
-        winSessionNote.style.cssText = 'font-size: 10px; color: var(--text-secondary); margin-bottom: 6px;';
-        winSessionNote.textContent = 'Session-only (only affects this PowerShell window):';
-        winCard.appendChild(winSessionNote);
-        winCard.appendChild(this.createCodeBlock('$env:OPENAI_BASE_URL="http://127.0.0.1:8742/openai/v1"\n$env:ANTHROPIC_BASE_URL="http://127.0.0.1:8742/anthropic"'));
-        envRow.appendChild(winCard);
-
-        content.appendChild(envRow);
-
-        const step2Note = document.createElement('div');
-        step2Note.style.cssText = 'font-size: 11px; color: var(--text-secondary); margin-bottom: 16px;';
-        step2Note.textContent = 'Then run your application. All LLM traffic will route through SecureVector.';
-        content.appendChild(step2Note);
-
-        // Available Endpoints
-        const pathsLabel = document.createElement('div');
-        pathsLabel.style.cssText = 'font-weight: 600; font-size: 13px; color: var(--accent-primary); margin-bottom: 8px;';
-        pathsLabel.textContent = 'Available Endpoints';
-        content.appendChild(pathsLabel);
-
-        content.appendChild(this.createCodeBlock('OpenAI:    http://localhost:8742/openai/v1\nAnthropic: http://localhost:8742/anthropic\nOllama:    http://localhost:8742/ollama/v1\nGoogle:    http://localhost:8742/gemini/v1beta\nGroq:      http://localhost:8742/groq/v1\nMistral:   http://localhost:8742/mistral/v1\nDeepSeek:  http://localhost:8742/deepseek/v1\nxAI:       http://localhost:8742/xai/v1\nTogether:  http://localhost:8742/together/v1\nCohere:    http://localhost:8742/cohere/v1\nCerebras:  http://localhost:8742/cerebras/v1\nMoonshot:  http://localhost:8742/moonshot/v1\nMiniMax:   http://localhost:8742/minimax/v1'));
-
-        card.appendChild(content);
-        return card;
-    },
-
-    createExampleCodeCard(integration) {
-        const card = document.createElement('div');
-        card.style.cssText = 'background: var(--bg-card); border: 1px solid var(--border-default); border-radius: 8px; margin-bottom: 16px; overflow: hidden;';
-
-        // Header
-        const header = document.createElement('div');
-        header.style.cssText = 'padding: 16px; border-bottom: 1px solid var(--border-default);';
-
-        const titleText = document.createElement('div');
-        titleText.style.cssText = 'font-weight: 600; font-size: 15px;';
-        titleText.textContent = 'Option 3: Code Examples';
-        header.appendChild(titleText);
-
-        const subtitleText = document.createElement('div');
-        subtitleText.style.cssText = 'font-size: 12px; color: var(--text-secondary);';
-        subtitleText.textContent = 'If you like to code it yourself';
-        header.appendChild(subtitleText);
-
-        card.appendChild(header);
-
-        // Code block
-        const codeWrapper = this.createCodeBlock(integration.exampleCode);
-        card.appendChild(codeWrapper);
-
-        return card;
-    },
-
-    updateProxySteps(integrationId) {
-        const select = document.getElementById('provider-select-' + integrationId);
-        const container = document.getElementById('proxy-steps-' + integrationId);
-        if (!select || !container) return;
-
-        const provider = select.value;
-        const config = this.providers[provider];
-
-        // Clear container
-        while (container.firstChild) {
-            container.removeChild(container.firstChild);
-        }
-
-        // Step 1
-        const step1Label = document.createElement('div');
-        step1Label.style.cssText = 'font-weight: 600; font-size: 13px; color: var(--accent-primary); margin-bottom: 8px;';
-        step1Label.textContent = 'Step 1: Start SecureVector Proxy';
-        container.appendChild(step1Label);
-
-        const step1Block = this.createCodeBlock('securevector-app --proxy --provider ' + provider + ' --web');
-        step1Block.style.marginBottom = '12px';
-        container.appendChild(step1Block);
-
-        // Start Proxy button row (inside Step 1)
-        const btnRow = document.createElement('div');
-        btnRow.style.cssText = 'display: flex; align-items: center; gap: 12px; margin-bottom: 16px;';
-
-        const startBtn = document.createElement('button');
-        startBtn.id = 'start-proxy-single';
-        startBtn.style.cssText = 'background: var(--accent-primary); color: white; border: none; padding: 10px 20px; border-radius: 6px; font-weight: 600; cursor: pointer; font-size: 13px;';
-        startBtn.textContent = 'Start Proxy';
-        startBtn.onclick = async () => {
-            startBtn.disabled = true;
-            startBtn.textContent = 'Starting...';
-            const result = await IntegrationPage.startProxy(provider, false);
-            if (result.status === 'started') {
-                await IntegrationPage.updateProxyButtons();
-            } else {
-                alert(result.message);
-                startBtn.disabled = false;
-                startBtn.textContent = 'Start Proxy';
-            }
-        };
-        btnRow.appendChild(startBtn);
-
-        const stopBtn = document.createElement('button');
-        stopBtn.id = 'stop-proxy-single';
-        stopBtn.style.cssText = 'background: #ef4444; color: white; border: none; padding: 10px 20px; border-radius: 6px; font-weight: 600; cursor: pointer; font-size: 13px; display: none;';
-        stopBtn.textContent = 'Stop Proxy';
-        stopBtn.onclick = async () => {
-            stopBtn.disabled = true;
-            stopBtn.textContent = 'Stopping...';
-            await IntegrationPage.stopProxy();
-            await IntegrationPage.updateProxyButtons();
-        };
-        btnRow.appendChild(stopBtn);
-
-        const statusText = document.createElement('span');
-        statusText.id = 'proxy-status-single';
-        statusText.style.cssText = 'font-size: 12px; color: var(--text-secondary);';
-        statusText.textContent = 'Not running';
-        btnRow.appendChild(statusText);
-
-        container.appendChild(btnRow);
-
-        // Step 2
-        const step2Label = document.createElement('div');
-        step2Label.style.cssText = 'font-weight: 600; font-size: 13px; color: var(--accent-primary); margin-bottom: 8px;';
-        step2Label.textContent = 'Step 2: Configure your client app';
-        container.appendChild(step2Label);
-
-        // Two-column layout: Linux/macOS | Windows
-        const singleEnvRow = document.createElement('div');
-        singleEnvRow.style.cssText = 'display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; margin-bottom: 8px;';
-
-        const sLinuxCard = document.createElement('div');
-        sLinuxCard.style.cssText = 'background: var(--bg-tertiary); border: 1px solid var(--border-default); border-radius: 8px; padding: 12px;';
-        const sLinuxTitle = document.createElement('div');
-        sLinuxTitle.style.cssText = 'font-weight: 600; font-size: 12px; color: var(--text-primary); margin-bottom: 8px;';
-        sLinuxTitle.textContent = 'Linux / macOS';
-        sLinuxCard.appendChild(sLinuxTitle);
-
-        const sWinCard = document.createElement('div');
-        sWinCard.style.cssText = 'background: var(--bg-tertiary); border: 1px solid var(--border-default); border-radius: 8px; padding: 12px;';
-        const sWinTitle = document.createElement('div');
-        sWinTitle.style.cssText = 'font-weight: 600; font-size: 12px; color: var(--text-primary); margin-bottom: 8px;';
-        sWinTitle.textContent = 'Windows (PowerShell)';
-        sWinCard.appendChild(sWinTitle);
-
-        // Special handling for Ollama - show both options for Open WebUI
-        if (provider === 'ollama') {
-            sLinuxCard.appendChild(this.createCodeBlock('# Option A: Ollama API\nexport OLLAMA_HOST=http://localhost:8742/ollama\n\n# Option B: OpenAI API\nexport OPENAI_BASE_URL=http://localhost:8742/ollama/v1'));
-            const sWinSessionNote = document.createElement('div');
-            sWinSessionNote.style.cssText = 'font-size: 10px; color: var(--text-secondary); margin-bottom: 6px;';
-            sWinSessionNote.textContent = 'Session-only:';
-            sWinCard.appendChild(sWinSessionNote);
-            sWinCard.appendChild(this.createCodeBlock('# Option A: Ollama API\n$env:OLLAMA_HOST="http://127.0.0.1:8742/ollama"\n\n# Option B: OpenAI API\n$env:OPENAI_BASE_URL="http://127.0.0.1:8742/ollama/v1"'));
-
-            singleEnvRow.appendChild(sLinuxCard);
-            singleEnvRow.appendChild(sWinCard);
-            container.appendChild(singleEnvRow);
-
-            // Open WebUI specific
-            const openwebuiLabel = document.createElement('div');
-            openwebuiLabel.style.cssText = 'font-weight: 600; font-size: 12px; color: var(--text-secondary); margin-bottom: 6px;';
-            openwebuiLabel.textContent = 'For Open WebUI:';
-            container.appendChild(openwebuiLabel);
-
-            const openwebuiBlock = this.createCodeBlock('Settings → Connections → Ollama URL: http://localhost:8742/ollama');
-            openwebuiBlock.style.marginBottom = '8px';
-            container.appendChild(openwebuiBlock);
-
-            const step2Note = document.createElement('div');
-            step2Note.style.cssText = 'font-size: 11px; color: var(--text-secondary); margin-bottom: 16px;';
-            step2Note.textContent = 'Traffic routes: Open WebUI → SecureVector Proxy → Ollama';
-            container.appendChild(step2Note);
-        } else if (provider === 'gemini') {
-            // Special handling for Gemini - needs API key as env var
-            sLinuxCard.appendChild(this.createCodeBlock('export GEMINI_API_KEY="your-gemini-api-key"'));
-            const sWinSessionNote = document.createElement('div');
-            sWinSessionNote.style.cssText = 'font-size: 10px; color: var(--text-secondary); margin-bottom: 6px;';
-            sWinSessionNote.textContent = 'Session-only:';
-            sWinCard.appendChild(sWinSessionNote);
-            sWinCard.appendChild(this.createCodeBlock('$env:GEMINI_API_KEY="your-gemini-api-key"'));
-
-            singleEnvRow.appendChild(sLinuxCard);
-            singleEnvRow.appendChild(sWinCard);
-            container.appendChild(singleEnvRow);
-
-            const geminiNote = document.createElement('div');
-            geminiNote.style.cssText = 'font-size: 11px; color: var(--text-secondary); margin-bottom: 12px; padding: 10px 12px; background: rgba(0, 188, 212, 0.1); border-left: 3px solid var(--accent-primary); border-radius: 4px; line-height: 1.6;';
-            const geminiStrong = document.createElement('strong');
-            geminiStrong.style.color = 'var(--accent-primary)';
-            geminiStrong.textContent = 'Gemini Authentication: ';
-            geminiNote.appendChild(geminiStrong);
-            geminiNote.appendChild(document.createTextNode('Set the API key as an environment variable. The proxy will automatically append it as '));
-            const queryParam = document.createElement('code');
-            queryParam.style.cssText = 'background: var(--bg-tertiary); padding: 2px 6px; border-radius: 3px; font-size: 11px;';
-            queryParam.textContent = '?key=...';
-            geminiNote.appendChild(queryParam);
-            geminiNote.appendChild(document.createTextNode(' when forwarding to Google.'));
-            container.appendChild(geminiNote);
-        } else {
-            sLinuxCard.appendChild(this.createCodeBlock('export ' + config.env + '=http://localhost:8742' + config.path));
-            const sWinSessionNote = document.createElement('div');
-            sWinSessionNote.style.cssText = 'font-size: 10px; color: var(--text-secondary); margin-bottom: 6px;';
-            sWinSessionNote.textContent = 'Session-only:';
-            sWinCard.appendChild(sWinSessionNote);
-            sWinCard.appendChild(this.createCodeBlock('$env:' + config.env + '="http://127.0.0.1:8742' + config.path + '"'));
-
-            singleEnvRow.appendChild(sLinuxCard);
-            singleEnvRow.appendChild(sWinCard);
-            container.appendChild(singleEnvRow);
-
-            const step2Note = document.createElement('div');
-            step2Note.style.cssText = 'font-size: 11px; color: var(--text-secondary); margin-bottom: 16px;';
-            step2Note.textContent = 'Set this in your client app. Traffic routes: Client → SecureVector → ' + config.label + '.';
-            container.appendChild(step2Note);
-        }
-
-        // Update button states
-        IntegrationPage.updateProxyButtons();
-    },
-
-    // OpenClaw provider configs with env vars (pi-ai supported)
-    // configOnly: true means no env var override exists — needs openclaw.json custom provider config
-    openclawProviders: {
-        openai: { label: 'OpenAI', env: 'OPENAI_BASE_URL', path: '/openai/v1' },
-        anthropic: { label: 'Anthropic', env: 'ANTHROPIC_BASE_URL', path: '/anthropic' },
-        gemini: { label: 'Google Gemini', env: null, path: '/gemini/v1beta', configOnly: true },
-        groq: { label: 'Groq', env: 'OPENAI_BASE_URL', path: '/groq/v1' },
-        mistral: { label: 'Mistral', env: 'OPENAI_BASE_URL', path: '/mistral/v1' },
-        deepseek: { label: 'DeepSeek', env: 'OPENAI_BASE_URL', path: '/deepseek/v1' },
-        together: { label: 'Together AI', env: 'OPENAI_BASE_URL', path: '/together/v1' },
-        cohere: { label: 'Cohere', env: 'OPENAI_BASE_URL', path: '/cohere/v1' },
-        xai: { label: 'xAI (Grok)', env: 'OPENAI_BASE_URL', path: '/xai/v1' },
-        cerebras: { label: 'Cerebras', env: 'OPENAI_BASE_URL', path: '/cerebras/v1' },
-        moonshot: { label: 'Moonshot', env: 'OPENAI_BASE_URL', path: '/moonshot/v1' },
-        minimax: { label: 'MiniMax', env: 'OPENAI_BASE_URL', path: '/minimax/v1' },
     },
 
     createClaudeCodePluginCard() {
@@ -3202,12 +2666,12 @@ def chat_with_protection(user_input):
         const headerLeft = document.createElement('div');
         const title = document.createElement('div');
         title.style.cssText = 'font-weight: 600; font-size: 15px;';
-        title.textContent = 'Threat Blocking (Optional)';
+        title.textContent = 'Block Mode (proxy traffic)';
         headerLeft.appendChild(title);
 
         const subtitle = document.createElement('div');
         subtitle.style.cssText = 'font-size: 12px; color: var(--text-secondary); margin-top: 4px;';
-        subtitle.textContent = 'Intercept and block threats before they reach the LLM via multi-provider proxy';
+        subtitle.textContent = 'Blocks threats in traffic sent through the proxy.';
         headerLeft.appendChild(subtitle);
         header.appendChild(headerLeft);
 
@@ -3247,7 +2711,7 @@ def chat_with_protection(user_input):
 
         const proxyDesc = document.createElement('div');
         proxyDesc.style.cssText = 'font-size: 12px; color: var(--text-secondary); margin-bottom: 10px; line-height: 1.5;';
-        proxyDesc.textContent = 'Routes all LLM traffic through SecureVector for threat interception. All 13 providers available instantly.';
+        proxyDesc.textContent = 'Sends model traffic through SecureVector for scanning.';
         content.appendChild(proxyDesc);
 
         const proxyBtnRow = document.createElement('div');
@@ -3374,7 +2838,7 @@ def chat_with_protection(user_input):
                 const data = await res.json();
                 if (data.status === 'started' || data.status === 'already_running') {
                     blockingStatus.style.color = 'var(--success)';
-                    blockingStatus.textContent = 'Block mode active: multi-provider proxy is intercepting and scanning all LLM traffic.';
+                    blockingStatus.textContent = 'Block Mode on for proxy traffic.';
                     await refreshProxyStatus();
                 } else {
                     proxyStatusLabel.textContent = '';
@@ -3392,114 +2856,18 @@ def chat_with_protection(user_input):
             startProxyBtn.textContent = 'Start Multi-Provider Proxy';
         };
 
-        // --- Toggle handler: enable/disable block mode ---
+        // --- Toggle handler: Block Mode is a setting only. It never starts or
+        // stops the proxy; the Start button below is the explicit action. ---
         toggleInput.onchange = async () => {
             const enable = toggleInput.checked;
             toggleInput.disabled = true;
             updateToggleVisual(enable);
-            blockingStatus.style.color = 'var(--text-secondary)';
-            blockingStatus.textContent = enable ? 'Enabling...' : 'Disabling...';
-
             try {
                 await API.updateSettings({ block_threats: enable });
-
-                if (enable) {
-                    content.style.display = 'block';
-                    blockingStatus.style.color = 'var(--text-secondary)';
-                    blockingStatus.textContent = 'Starting multi-provider proxy...';
-                    // Auto-start proxy when block mode is enabled
-                    await startProxy();
-
-                    // Show config instructions modal
-                    const modalContent = document.createElement('div');
-
-                    const mDesc = document.createElement('p');
-                    mDesc.style.cssText = 'font-size: 13px; color: var(--text-secondary); margin-bottom: 16px;';
-                    mDesc.textContent = 'Set your AI provider base URL to the proxy address, then restart your agent.';
-                    modalContent.appendChild(mDesc);
-
-                    // Two horizontal boxes
-                    const mGrid = document.createElement('div');
-                    mGrid.style.cssText = 'display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-bottom: 12px;';
-
-                    // --- Box 1: OpenClaw ---
-                    const mBoxOC = document.createElement('div');
-                    mBoxOC.style.cssText = 'background: var(--bg-secondary); border: 1px solid var(--border-default); border-radius: 8px; padding: 14px;';
-                    const mBoxOCTitle = document.createElement('div');
-                    mBoxOCTitle.style.cssText = 'font-weight: 600; font-size: 13px; margin-bottom: 6px;';
-                    mBoxOCTitle.textContent = 'OpenClaw / ClawdBot';
-                    mBoxOC.appendChild(mBoxOCTitle);
-                    const mBoxOCDesc = document.createElement('div');
-                    mBoxOCDesc.style.cssText = 'font-size: 12px; color: var(--text-secondary); margin-bottom: 10px;';
-                    mBoxOCDesc.textContent = 'Set baseUrl in openclaw.json provider config:';
-                    mBoxOC.appendChild(mBoxOCDesc);
-                    const mOCCode = document.createElement('div');
-                    mOCCode.style.cssText = 'background: var(--bg-tertiary); border-radius: 6px; padding: 10px; font-family: monospace; font-size: 12px; line-height: 1.6; word-break: break-all;';
-                    mOCCode.textContent = '"baseUrl": "http://127.0.0.1:8742/openai/v1"';
-                    mBoxOC.appendChild(mOCCode);
-                    mGrid.appendChild(mBoxOC);
-
-                    // --- Box 2: Environment Variables ---
-                    const mBoxEnv = document.createElement('div');
-                    mBoxEnv.style.cssText = 'background: var(--bg-secondary); border: 1px solid var(--border-default); border-radius: 8px; padding: 14px;';
-                    const mBoxEnvTitle = document.createElement('div');
-                    mBoxEnvTitle.style.cssText = 'font-weight: 600; font-size: 13px; margin-bottom: 6px;';
-                    mBoxEnvTitle.textContent = 'Other Agents / Frameworks';
-                    mBoxEnv.appendChild(mBoxEnvTitle);
-                    const mBoxEnvDesc = document.createElement('div');
-                    mBoxEnvDesc.style.cssText = 'font-size: 12px; color: var(--text-secondary); margin-bottom: 10px;';
-                    mBoxEnvDesc.textContent = 'Set the base URL environment variable:';
-                    mBoxEnv.appendChild(mBoxEnvDesc);
-                    const mEnvCode = document.createElement('div');
-                    mEnvCode.style.cssText = 'background: var(--bg-tertiary); border-radius: 6px; padding: 10px; font-family: monospace; font-size: 12px; line-height: 1.6; word-break: break-all;';
-                    mEnvCode.textContent = 'export OPENAI_BASE_URL=http://127.0.0.1:8742/openai/v1';
-                    mBoxEnv.appendChild(mEnvCode);
-                    mGrid.appendChild(mBoxEnv);
-
-                    modalContent.appendChild(mGrid);
-
-                    const mNote = document.createElement('p');
-                    mNote.style.cssText = 'font-size: 12px; color: var(--text-secondary);';
-                    mNote.textContent = 'Supports OpenAI, Anthropic, Gemini, and Ollama. See docs for provider-specific URLs.';
-                    modalContent.appendChild(mNote);
-
-                    Modal.show({
-                        title: 'Route Traffic Through Proxy',
-                        content: modalContent,
-                        size: 'medium',
-                        actions: [
-                            { label: 'Got it', primary: true }
-                        ]
-                    });
-                } else {
-                    // Stop proxy and show unset instructions
-                    try {
-                        await fetch('/api/proxy/stop', { method: 'POST' });
-                    } catch { /* proxy may not be running or in-process */ }
-                    content.style.display = 'none';
-
-                    const vars = ['OPENAI_BASE_URL', 'ANTHROPIC_BASE_URL', 'GEMINI_BASE_URL', 'GROQ_BASE_URL', 'MISTRAL_BASE_URL', 'XAI_BASE_URL'];
-                    const modalContent = document.createElement('div');
-                    modalContent.innerHTML = `
-                        <div style="background: #fef3c7; border: 1px solid #f59e0b; border-radius: 8px; padding: 12px; margin-bottom: 12px;">
-                            <strong style="color: #92400e;">Important:</strong>
-                            <span style="color: #92400e; font-size: 13px;">Restart OpenClaw after unsetting these variables. The SecureVector plugin will continue monitoring without the proxy.</span>
-                        </div>
-                        <p style="margin-bottom: 12px;">To avoid connection errors, unset the proxy environment variables:</p>
-                        <div style="background: var(--bg-tertiary); border-radius: 6px; padding: 12px; font-family: monospace; font-size: 13px; margin-bottom: 12px; line-height: 1.8;">
-                            <div style="color: var(--text-secondary); margin-bottom: 8px;"># Linux / macOS</div>
-                            ${vars.map(v => `<div>unset ${v}</div>`).join('')}
-                            <div style="color: var(--text-secondary); margin-top: 12px; margin-bottom: 8px;"># Windows (PowerShell)</div>
-                            ${vars.map(v => `<div>Remove-Item Env:\\${v} -ErrorAction SilentlyContinue</div>`).join('')}
-                        </div>
-                    `;
-                    Modal.show({
-                        title: 'Block Mode Disabled: Restart OpenClaw',
-                        content: modalContent,
-                        size: 'medium',
-                        actions: [{ label: 'Got it', primary: true }]
-                    });
-                }
+                content.style.display = enable ? 'block' : 'none';
+                blockingStatus.style.color = 'var(--text-secondary)';
+                blockingStatus.textContent = enable ? 'Block Mode on for proxy traffic. Start the proxy to route traffic through it.' : '';
+                if (enable) await refreshProxyStatus();
             } catch {
                 blockingStatus.style.color = 'var(--error)';
                 blockingStatus.textContent = 'Failed to update setting';
@@ -3539,7 +2907,7 @@ def chat_with_protection(user_input):
                 if (blockEnabled) {
                     content.style.display = 'block';
                     blockingStatus.style.color = 'var(--success)';
-                    blockingStatus.textContent = 'Block mode active: multi-provider proxy is intercepting and scanning all LLM traffic.';
+                    blockingStatus.textContent = 'Block Mode on for proxy traffic.';
                     await refreshProxyStatus();
                 } else {
                     blockingStatus.textContent = '';
@@ -3550,48 +2918,6 @@ def chat_with_protection(user_input):
             }
             toggleInput.disabled = false;
         })();
-
-        return card;
-    },
-
-    createOpenClawCard() {
-        const card = document.createElement('div');
-        card.style.cssText = 'background: var(--bg-card); border: 2px solid var(--accent-primary); border-radius: 8px; margin-bottom: 16px; overflow: hidden; animation: pulse-border 2s ease-in-out 3;';
-
-        // Header
-        const header = document.createElement('div');
-        header.style.cssText = 'padding: 16px; border-bottom: 1px solid var(--border-default); display: flex; align-items: center; justify-content: space-between;';
-
-        const titleDiv = document.createElement('div');
-        const titleText = document.createElement('div');
-        titleText.style.cssText = 'font-weight: 600; font-size: 15px;';
-        titleText.textContent = 'Option 2: Proxy (Full Protection)';
-        titleDiv.appendChild(titleText);
-
-        const subtitleText = document.createElement('div');
-        subtitleText.style.cssText = 'font-size: 12px; color: var(--text-secondary);';
-        subtitleText.textContent = 'Full threat blocking with proxy interception: auto-patches pi-ai';
-        titleDiv.appendChild(subtitleText);
-        header.appendChild(titleDiv);
-
-        card.appendChild(header);
-
-        // Content
-        const content = document.createElement('div');
-        content.style.cssText = 'padding: 16px;';
-
-        // Steps container
-        const stepsContainer = document.createElement('div');
-        stepsContainer.id = 'openclaw-steps';
-        content.appendChild(stepsContainer);
-
-        card.appendChild(content);
-
-        // Initial render of steps and check proxy status
-        setTimeout(() => {
-            this.updateOpenClawSteps();
-            this.updateOpenClawProxyButton();
-        }, 0);
 
         return card;
     },
@@ -3660,256 +2986,6 @@ def chat_with_protection(user_input):
         content.appendChild(revertBtn);
 
         card.appendChild(content);
-        return card;
-    },
-
-    updateOpenClawSteps() {
-        const container = document.getElementById('openclaw-steps');
-        if (!container) return;
-
-        // Clear container
-        while (container.firstChild) {
-            container.removeChild(container.firstChild);
-        }
-
-        // Step 1
-        const step1Label = document.createElement('div');
-        step1Label.style.cssText = 'font-weight: 600; font-size: 13px; color: var(--accent-primary); margin-bottom: 8px;';
-        step1Label.textContent = 'Step 1: Start SecureVector with OpenClaw flag';
-        container.appendChild(step1Label);
-
-        const step1Block = this.createCodeBlock('securevector-app --proxy --multi --web --openclaw');
-        step1Block.style.marginBottom = '8px';
-        container.appendChild(step1Block);
-
-        const step1Note = document.createElement('div');
-        step1Note.style.cssText = 'font-size: 11px; color: var(--text-secondary); margin-bottom: 12px;';
-        step1Note.textContent = 'The --openclaw flag auto-patches pi-ai provider files. The --multi flag enables all providers at once.';
-        container.appendChild(step1Note);
-
-        // Start Proxy button row
-        const btnRow = document.createElement('div');
-        btnRow.style.cssText = 'display: flex; align-items: center; gap: 12px; margin-bottom: 16px; flex-wrap: wrap;';
-
-        const startBtn = document.createElement('button');
-        startBtn.id = 'start-proxy-openclaw';
-        startBtn.style.cssText = 'background: var(--accent-primary); color: white; border: none; padding: 10px 14px; border-radius: 6px; font-weight: 600; cursor: pointer; font-size: 12px;';
-        startBtn.textContent = 'Start Multi-Provider Proxy';
-        startBtn.onclick = async () => {
-            startBtn.disabled = true;
-            startBtn.textContent = 'Starting...';
-            const result = await IntegrationPage.startProxy('openai', true);
-            if (result.status === 'started') {
-                await IntegrationPage.updateOpenClawProxyButton();
-            } else {
-                alert(result.message);
-                startBtn.disabled = false;
-                startBtn.textContent = 'Start Multi-Provider Proxy';
-            }
-        };
-        btnRow.appendChild(startBtn);
-
-        const stopBtn = document.createElement('button');
-        stopBtn.id = 'stop-proxy-openclaw';
-        stopBtn.style.cssText = 'background: #ef4444; color: white; border: none; padding: 10px 20px; border-radius: 6px; font-weight: 600; cursor: pointer; font-size: 13px; display: none;';
-        stopBtn.textContent = 'Stop Proxy';
-        stopBtn.onclick = async () => {
-            stopBtn.disabled = true;
-            stopBtn.textContent = 'Stopping...';
-            await IntegrationPage.stopProxy();
-            await IntegrationPage.updateOpenClawProxyButton();
-        };
-        btnRow.appendChild(stopBtn);
-
-        const statusText = document.createElement('span');
-        statusText.id = 'proxy-status-openclaw';
-        statusText.style.cssText = 'font-size: 12px; color: var(--text-secondary);';
-        statusText.textContent = 'Not running';
-        btnRow.appendChild(statusText);
-
-        container.appendChild(btnRow);
-
-        // Step 2: Set environment variables
-        const step2Label = document.createElement('div');
-        step2Label.style.cssText = 'font-weight: 600; font-size: 13px; color: var(--accent-primary); margin-bottom: 8px;';
-        step2Label.textContent = 'Step 2: Set environment variables (in another terminal)';
-        container.appendChild(step2Label);
-
-        // Two-column layout: Linux/macOS | Windows
-        const envRow = document.createElement('div');
-        envRow.style.cssText = 'display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; margin-bottom: 8px;';
-
-        // Linux/macOS card
-        const linuxCard = document.createElement('div');
-        linuxCard.style.cssText = 'background: var(--bg-tertiary); border: 1px solid var(--border-default); border-radius: 8px; padding: 12px;';
-        const linuxTitle = document.createElement('div');
-        linuxTitle.style.cssText = 'font-weight: 600; font-size: 12px; color: var(--text-primary); margin-bottom: 8px;';
-        linuxTitle.textContent = 'Linux / macOS';
-        linuxCard.appendChild(linuxTitle);
-        const linuxCode = this.createCodeBlock('export OPENAI_BASE_URL=http://localhost:8742/openai/v1\nexport ANTHROPIC_BASE_URL=http://localhost:8742/anthropic\nexport GEMINI_API_KEY="your-gemini-api-key"\nexport GOOGLE_GENAI_BASE_URL=http://localhost:8742/gemini/v1beta');
-        linuxCard.appendChild(linuxCode);
-        envRow.appendChild(linuxCard);
-
-        // Windows card
-        const winCard = document.createElement('div');
-        winCard.style.cssText = 'background: var(--bg-tertiary); border: 1px solid var(--border-default); border-radius: 8px; padding: 12px;';
-        const winTitle = document.createElement('div');
-        winTitle.style.cssText = 'font-weight: 600; font-size: 12px; color: var(--text-primary); margin-bottom: 8px;';
-        winTitle.textContent = 'Windows (PowerShell)';
-        winCard.appendChild(winTitle);
-        const winCodeSessionNote = document.createElement('div');
-        winCodeSessionNote.style.cssText = 'font-size: 10px; color: var(--text-secondary); margin-bottom: 6px;';
-        winCodeSessionNote.textContent = 'Session-only (only affects this PowerShell window):';
-        winCard.appendChild(winCodeSessionNote);
-        const winCode = this.createCodeBlock('$env:OPENAI_BASE_URL="http://127.0.0.1:8742/openai/v1"\n$env:ANTHROPIC_BASE_URL="http://127.0.0.1:8742/anthropic"\n$env:GEMINI_API_KEY="your-gemini-api-key"\n$env:GOOGLE_GENAI_BASE_URL="http://127.0.0.1:8742/gemini/v1beta"');
-        winCard.appendChild(winCode);
-        envRow.appendChild(winCard);
-
-        container.appendChild(envRow);
-
-        const step2Note = document.createElement('div');
-        step2Note.style.cssText = 'font-size: 11px; color: var(--text-secondary); margin-bottom: 12px; line-height: 1.5;';
-        step2Note.textContent = 'Your API keys (OPENAI_API_KEY, ANTHROPIC_API_KEY, etc.) should already be set in your environment. These can be set in a different terminal session.';
-        container.appendChild(step2Note);
-
-        // Gemini-specific warning
-        const geminiWarning = document.createElement('div');
-        geminiWarning.style.cssText = 'font-size: 12px; color: var(--text-primary); margin-bottom: 12px; padding: 12px 14px; background: rgba(255, 152, 0, 0.15); border-left: 4px solid var(--warning); border-radius: 6px; line-height: 1.6;';
-        const warningIcon = document.createElement('strong');
-        warningIcon.style.color = 'var(--warning)';
-        warningIcon.textContent = '⚠️ GEMINI USERS ONLY: ';
-        geminiWarning.appendChild(warningIcon);
-        geminiWarning.appendChild(document.createTextNode('If using Google Gemini, set '));
-        const geminiKeyCode = document.createElement('code');
-        geminiKeyCode.style.cssText = 'background: var(--bg-tertiary); padding: 2px 6px; border-radius: 3px; font-size: 11px;';
-        geminiKeyCode.textContent = 'GEMINI_API_KEY';
-        geminiWarning.appendChild(geminiKeyCode);
-        geminiWarning.appendChild(document.createTextNode(' and '));
-        const geminiUrlCode = document.createElement('code');
-        geminiUrlCode.style.cssText = 'background: var(--bg-tertiary); padding: 2px 6px; border-radius: 3px; font-size: 11px;';
-        geminiUrlCode.textContent = 'GOOGLE_GENAI_BASE_URL';
-        geminiWarning.appendChild(geminiUrlCode);
-        geminiWarning.appendChild(document.createTextNode(' in the '));
-        const sameSessionStrong = document.createElement('strong');
-        sameSessionStrong.textContent = 'SAME session';
-        geminiWarning.appendChild(sameSessionStrong);
-        geminiWarning.appendChild(document.createTextNode(' BEFORE starting '));
-        const codeEl = document.createElement('code');
-        codeEl.style.cssText = 'background: var(--bg-tertiary); padding: 2px 6px; border-radius: 3px; font-size: 11px;';
-        codeEl.textContent = 'securevector-app --web';
-        geminiWarning.appendChild(codeEl);
-        geminiWarning.appendChild(document.createTextNode('. The proxy needs to read these to inject your API key.'));
-        container.appendChild(geminiWarning);
-
-        // How to set Gemini env vars before starting
-        const geminiHowTo = document.createElement('div');
-        geminiHowTo.style.cssText = 'font-size: 11px; color: var(--text-secondary); margin-bottom: 12px; padding: 10px 12px; background: rgba(0, 188, 212, 0.1); border-left: 3px solid var(--accent-primary); border-radius: 4px; line-height: 1.6;';
-        const geminiStrong = document.createElement('strong');
-        geminiStrong.style.color = 'var(--accent-primary)';
-        geminiStrong.textContent = 'How to set Gemini env vars: ';
-        geminiHowTo.appendChild(geminiStrong);
-        geminiHowTo.appendChild(document.createTextNode('In the same terminal, run the export/set commands from Step 2 above, then immediately run '));
-        const startCmd = document.createElement('code');
-        startCmd.style.cssText = 'background: var(--bg-tertiary); padding: 2px 6px; border-radius: 3px; font-size: 11px;';
-        startCmd.textContent = 'securevector-app --proxy --multi --web --openclaw';
-        geminiHowTo.appendChild(startCmd);
-        geminiHowTo.appendChild(document.createTextNode(' in that same session.'));
-        container.appendChild(geminiHowTo);
-
-        const otherNote = document.createElement('div');
-        otherNote.style.cssText = 'font-size: 11px; color: var(--text-secondary); margin-bottom: 16px; padding: 10px 14px; background: var(--bg-tertiary); border-radius: 6px; line-height: 1.6;';
-        const otherStrong = document.createElement('strong');
-        otherStrong.textContent = 'Other providers (Groq, Mistral, DeepSeek, xAI, etc.): ';
-        otherNote.appendChild(otherStrong);
-        otherNote.appendChild(document.createTextNode('These all share OPENAI_BASE_URL, so only one can be set via env vars at a time. The --openclaw flag in Step 1 patches each pi-ai provider file individually, routing all of them through the proxy automatically.'));
-        container.appendChild(otherNote);
-
-        // Step 3: Gemini config (Gemini needs openclaw.json custom provider — must be configured before starting OpenClaw)
-        const geminiConfig = this.openclawProviders.gemini;
-        const step3Label = document.createElement('div');
-        step3Label.style.cssText = 'font-weight: 600; font-size: 13px; color: var(--accent-primary); margin-bottom: 8px;';
-        step3Label.textContent = 'Step 3: Configure Gemini (optional)';
-        container.appendChild(step3Label);
-
-        const geminiSection = document.createElement('div');
-        geminiSection.style.cssText = 'padding: 14px; background: var(--bg-tertiary); border: 1px solid var(--border-default); border-radius: 8px; margin-bottom: 16px;';
-
-        const geminiDesc = document.createElement('div');
-        geminiDesc.style.cssText = 'font-size: 12px; color: var(--text-secondary); margin-bottom: 10px; line-height: 1.5;';
-        geminiDesc.textContent = 'To use Gemini through the proxy, add a custom provider to ~/.openclaw/openclaw.json under "models.providers":';
-        geminiSection.appendChild(geminiDesc);
-
-        const geminiJson = '"gemini-sv": {\n  "baseUrl": "http://localhost:' + (window.__SV_PROXY_PORT || 8742) + geminiConfig.path + '",\n  "apiKey": "YOUR_GEMINI_API_KEY",\n  "api": "google-generative-ai",\n  "models": [\n    {\n      "id": "gemini-2.0-flash",\n      "name": "Gemini 2.0 Flash",\n      "contextWindow": 200000,\n      "maxTokens": 8192\n    }\n  ]\n}';
-        const geminiBlock = this.createCodeBlock(geminiJson);
-        geminiBlock.style.marginBottom = '8px';
-        geminiSection.appendChild(geminiBlock);
-
-        const geminiUsage = document.createElement('div');
-        geminiUsage.style.cssText = 'font-size: 11px; color: var(--text-secondary); line-height: 1.5;';
-        geminiUsage.textContent = 'Then use gemini-sv/gemini-2.0-flash as your model in OpenClaw.';
-        geminiSection.appendChild(geminiUsage);
-
-        container.appendChild(geminiSection);
-
-        // Step 4: Start OpenClaw
-        const step4Label = document.createElement('div');
-        step4Label.style.cssText = 'font-weight: 600; font-size: 13px; color: var(--accent-primary); margin-bottom: 8px;';
-        step4Label.textContent = 'Step 4: Start OpenClaw (in a different terminal)';
-        container.appendChild(step4Label);
-
-        const step4Block = this.createCodeBlock('openclaw gateway');
-        step4Block.style.marginBottom = '8px';
-        container.appendChild(step4Block);
-
-        const step4Note = document.createElement('div');
-        step4Note.style.cssText = 'font-size: 11px; color: var(--text-secondary); margin-bottom: 6px; line-height: 1.5;';
-        step4Note.textContent = 'All LLM traffic from OpenClaw now routes through SecureVector for threat detection.';
-        container.appendChild(step4Note);
-
-        const step4GeminiNote = document.createElement('div');
-        step4GeminiNote.style.cssText = 'font-size: 11px; color: var(--text-secondary); margin-bottom: 16px; padding: 8px 10px; background: var(--bg-tertiary); border-radius: 4px; line-height: 1.5;';
-        const step4Strong = document.createElement('strong');
-        step4Strong.textContent = 'For apps using Gemini: ';
-        step4GeminiNote.appendChild(step4Strong);
-        step4GeminiNote.appendChild(document.createTextNode('The app (OpenClaw) can run in any terminal session. Only the SecureVector proxy needs the Gemini env vars set in its session (from Step 1).'));
-        container.appendChild(step4GeminiNote);
-
-        // Not proxyable note
-        const notProxyableNote = document.createElement('div');
-        notProxyableNote.style.cssText = 'font-size: 11px; color: var(--text-secondary); margin-top: 12px; padding: 10px 14px; background: var(--bg-tertiary); border-radius: 6px; line-height: 1.5;';
-        const noteStrong = document.createElement('strong');
-        noteStrong.textContent = 'Note: ';
-        notProxyableNote.appendChild(noteStrong);
-        notProxyableNote.appendChild(document.createTextNode('Google Vertex AI and Amazon Bedrock use cloud SDK auth (GCP IAM / AWS SigV4) and are not proxyable. OpenAI Codex uses OAuth, not standard API keys.'));
-        container.appendChild(notProxyableNote);
-
-        // Update button states
-        IntegrationPage.updateOpenClawProxyButton();
-    },
-
-    createSdkCard(integration) {
-        const card = document.createElement('div');
-        card.style.cssText = 'background: var(--bg-card); border: 1px solid var(--border-default); border-radius: 8px; margin-bottom: 16px; overflow: hidden;';
-
-        // Header
-        const header = document.createElement('div');
-        header.style.cssText = 'padding: 16px; border-bottom: 1px solid var(--border-default);';
-
-        const titleText = document.createElement('div');
-        titleText.style.cssText = 'font-weight: 600; font-size: 15px;';
-        titleText.textContent = 'Option 3: SDK Integration';
-        header.appendChild(titleText);
-
-        const subtitleText = document.createElement('div');
-        subtitleText.style.cssText = 'font-size: 12px; color: var(--text-secondary);';
-        subtitleText.textContent = 'If you like to code it yourself';
-        header.appendChild(subtitleText);
-
-        card.appendChild(header);
-
-        // Code block (sdkSnippet is the current field; sdkCode kept for back-compat)
-        card.appendChild(this.createCodeBlock(integration.sdkSnippet || integration.sdkCode));
-
         return card;
     },
 
@@ -4150,22 +3226,139 @@ def chat_with_protection(user_input):
     },
 
     createOptionalProxySection(integration, integrationId) {
-        const details = document.createElement('details');
-        details.style.cssText = 'margin-bottom: 16px;';
-        const summary = document.createElement('summary');
-        summary.style.cssText = 'cursor: pointer; padding: 12px 16px; background: var(--bg-card); border: 1px solid var(--border-default); border-radius: 8px; font-size: 13px; font-weight: 600; color: var(--text-secondary); user-select: none;';
-        summary.textContent = 'Optional: legacy LLM proxy (advanced)';
-        details.appendChild(summary);
-        const body = document.createElement('div');
-        body.style.cssText = 'padding-top: 12px;';
-        const note = document.createElement('div');
-        note.style.cssText = 'font-size: 12px; color: var(--text-secondary); margin-bottom: 12px; line-height: 1.5;';
-        note.textContent = 'The proxy intercepts LLM traffic only (not tool calls). Prefer the SDK above for tool-call permissions, secret/threat scanning, and tamper-evident audit. Keep the proxy only if you specifically need base-URL LLM interception.';
-        body.appendChild(note);
-        body.appendChild(this.createMultiProviderCard());
-        body.appendChild(this.createProxyCard(integration, integrationId));
-        details.appendChild(body);
-        return details;
+        const row = document.createElement('div');
+        row.style.cssText = 'display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 16px; font-size: 12px; color: var(--text-secondary);';
+        row.appendChild(document.createTextNode('Need model traffic only, without the SDK?'));
+        const link = document.createElement('button');
+        link.type = 'button';
+        link.style.cssText = 'background: none; border: none; color: var(--accent-primary); font-size: 12px; font-weight: 600; cursor: pointer; padding: 0;';
+        link.textContent = 'Open the LLM proxy';
+        link.addEventListener('click', () => { if (window.Sidebar) Sidebar.navigate(this.PROXY_PAGE); });
+        row.appendChild(link);
+        return row;
+    },
+
+    // --- The LLM proxy: fallback for tools with no plugin or SDK -------------
+    // Setup snippets come from /api/proxy/status `setup`, which the server
+    // builds from LLMProxy.PROVIDERS; this page keeps no provider list.
+    PROXY_PAGE: 'proxy-ollama',
+
+    _ago(seconds) {
+        const s = Math.max(0, Math.round(seconds));
+        if (s < 60) return s + 's ago';
+        const m = Math.floor(s / 60);
+        if (m < 60) return m + ' min ago';
+        const h = Math.floor(m / 60);
+        if (h < 24) return h + ' h ago';
+        return Math.floor(h / 24) + ' d ago';
+    },
+
+    /** Plain data for the proxy card: running flag, traffic rows, snippets. */
+    proxyFallbackModel(status, nowMs) {
+        const st = status || {};
+        const t = st.traffic || {};
+        const last = typeof t.last_request_at === 'number'
+            ? this._ago((nowMs / 1000) - t.last_request_at)
+            : 'Never';
+        return {
+            running: !!st.running,
+            port: st.port || 8742,
+            traffic: [
+                { label: 'Requests', value: String(t.requests || 0) },
+                { label: 'Last request', value: last },
+                { label: 'Errors', value: String(t.errors || 0) },
+            ],
+            snippets: (Array.isArray(st.setup) ? st.setup : []).map(s => ({
+                provider: s.provider, label: s.label || s.provider, snippet: s.snippet,
+            })),
+        };
+    },
+
+    createProxyFallbackCard() {
+        const card = document.createElement('div');
+        card.style.cssText = 'background: var(--bg-card); border: 1px solid var(--border-default); border-radius: 8px; margin-bottom: 16px; padding: 16px;';
+
+        const title = document.createElement('div');
+        title.style.cssText = 'font-weight: 600; font-size: 15px;';
+        title.textContent = 'Proxy for tools with no plugin or SDK';
+        card.appendChild(title);
+        const line = document.createElement('div');
+        line.style.cssText = 'font-size: 12px; color: var(--text-secondary); margin: 4px 0 14px;';
+        line.textContent = 'Scans model traffic sent to its base URL. Use a plugin or SDK when your tool has one.';
+        card.appendChild(line);
+
+        // Status and the explicit start / stop control.
+        const controls = document.createElement('div');
+        controls.style.cssText = 'display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 14px;';
+        const statusText = document.createElement('span');
+        statusText.style.cssText = 'font-size: 12px; font-weight: 600;';
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'btn btn-primary btn-sm';
+        controls.appendChild(btn);
+        controls.appendChild(statusText);
+        card.appendChild(controls);
+
+        // Traffic counter.
+        const stats = document.createElement('div');
+        stats.style.cssText = 'display: grid; grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); gap: 8px; margin-bottom: 16px;';
+        card.appendChild(stats);
+
+        // One copyable snippet per provider.
+        const snipTitle = document.createElement('div');
+        snipTitle.style.cssText = 'font-weight: 600; font-size: 13px; margin-bottom: 8px;';
+        snipTitle.textContent = 'Point your tool at the proxy';
+        card.appendChild(snipTitle);
+        const snips = document.createElement('div');
+        snips.style.cssText = 'display: grid; gap: 8px;';
+        card.appendChild(snips);
+
+        let model = null;
+        const paint = (status) => {
+            model = this.proxyFallbackModel(status, Date.now());
+            statusText.textContent = model.running ? 'Running on port ' + model.port : 'Stopped';
+            statusText.style.color = model.running ? 'var(--success)' : 'var(--text-secondary)';
+            btn.textContent = model.running ? 'Stop proxy' : 'Start proxy';
+            btn.disabled = false;
+            stats.textContent = '';
+            model.traffic.forEach(r => {
+                const cell = document.createElement('div');
+                cell.style.cssText = 'background: var(--bg-tertiary); border-radius: 6px; padding: 8px 10px;';
+                const v = document.createElement('div');
+                v.style.cssText = 'font-weight: 600; font-size: 15px;';
+                v.textContent = r.value;
+                const l = document.createElement('div');
+                l.style.cssText = 'font-size: 11px; color: var(--text-secondary);';
+                l.textContent = r.label;
+                cell.appendChild(v);
+                cell.appendChild(l);
+                stats.appendChild(cell);
+            });
+            if (!snips.childNodes.length) {
+                model.snippets.forEach(s => {
+                    const lab = document.createElement('div');
+                    lab.style.cssText = 'font-size: 12px; color: var(--text-secondary);';
+                    lab.textContent = s.label;
+                    snips.appendChild(lab);
+                    snips.appendChild(this.createCodeBlock(s.snippet));
+                });
+            }
+        };
+
+        const refresh = async () => paint(await this.checkProxyStatus());
+        btn.addEventListener('click', async () => {
+            btn.disabled = true;
+            if (model && model.running) await this.stopProxy();
+            else await this.startProxy('openai', true, null);
+            await refresh();
+        });
+
+        refresh();
+        const timer = setInterval(() => {
+            if (!document.body.contains(card)) { clearInterval(timer); return; }
+            refresh();
+        }, 5000);
+        return card;
     },
 
     createNodeCard(integration) {
