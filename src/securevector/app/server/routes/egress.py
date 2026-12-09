@@ -586,6 +586,12 @@ class _CommitDb:
         return getattr(self.main, name)
 
 
+def _worker_alive(conn) -> bool:
+    from securevector.app.database.connection import _worker_alive as alive
+
+    return alive(conn)
+
+
 _COMMIT_POOL: dict = {}
 _COMMIT_POOL_LOCK = threading.Lock()
 
@@ -606,7 +612,12 @@ async def _open_commit(main) -> Optional[_CommitDb]:
         for k in [k for k in _COMMIT_POOL if k != key]:
             del _COMMIT_POOL[k]
         idle = _COMMIT_POOL.setdefault(key, [])
-        conn = idle.pop() if idle else None
+        conn = None
+        while idle and conn is None:
+            spare = idle.pop()
+            # One whose worker thread has ended would never answer: dropped.
+            if _worker_alive(spare):
+                conn = spare
     for old in stale:
         await _close_quietly(old)
     if conn is None:
@@ -658,7 +669,7 @@ async def _drop_commit(txdb: _CommitDb) -> None:
 
 async def _pool_or_close(txdb: _CommitDb) -> None:
     conn = txdb.conn
-    if not txdb.gate.dead and not conn.in_transaction:
+    if not txdb.gate.dead and _worker_alive(conn) and not conn.in_transaction:
         with _COMMIT_POOL_LOCK:
             idle = _COMMIT_POOL.setdefault(str(txdb.db_path), [])
             if len(idle) < 8:
@@ -668,6 +679,8 @@ async def _pool_or_close(txdb: _CommitDb) -> None:
 
 
 async def _close_quietly(conn) -> None:
+    if not _worker_alive(conn):
+        return  # its worker thread has ended: a close would never be answered
     try:
         await conn.close()
     except Exception:  # noqa: BLE001 - nothing to keep
