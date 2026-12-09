@@ -1152,8 +1152,13 @@ async def _codex_child_delivered(world):
 async def test_codex_child_gets_its_prompt_by_quiet_paste_without_a_hook_first(world, fast_watch):
     out, child = await _codex_child_delivered(world)
     assert [d for t, d in world.manager.host.writes if t == child][0].startswith(b"\x1b[200~")
-    assert "trigger=quiet" in [e["detail"] for e in await world.manager.store.list_events(child)
-                               if e["kind"] == "delegate_prompt"][0]
+
+    async def recorded():
+        return [e["detail"] for e in await world.manager.store.list_events(child) if e["kind"] == "delegate_prompt"]
+
+    # The event row is written just after the paste: wait for it.
+    assert await _until(recorded)
+    assert "trigger=quiet" in (await recorded())[0]
 
 
 @pytest.mark.asyncio

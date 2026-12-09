@@ -642,12 +642,21 @@ def _pre_tool_use(pipe: _Pipeline, tool: str, tool_input: dict, session_id: str,
     if not _needs_evaluate(tool):
         return "allow"
     # The hook sends the session's working folder (the hook event's cwd).
-    r = pipe.client.post("/api/egress/evaluate", json={
-        "tool_name": tool, "tool_input": tool_input or {},
-        "runtime_kind": RUNTIME_KIND, "session_id": session_id, "cwd": APP_WORKSPACE,
-    }, headers=headers)
-    body = _ok(r, "egress/evaluate", case_id)
-    reason = body.get("reason") or ""
+    from securevector.app.services.action_rules import NOT_IN_TIME_REASON
+
+    # "Could not read this command in time" says the machine was busy, not
+    # what the rules decide: it is asked again, twice at most. A call the
+    # app cannot answer in time on a third try is scored as it is answered.
+    for attempt in range(3):
+        r = pipe.client.post("/api/egress/evaluate", json={
+            "tool_name": tool, "tool_input": tool_input or {},
+            "runtime_kind": RUNTIME_KIND, "session_id": session_id, "cwd": APP_WORKSPACE,
+        }, headers=headers)
+        body = _ok(r, "egress/evaluate", case_id)
+        reason = body.get("reason") or ""
+        if body.get("action") != "block" or NOT_IN_TIME_REASON not in reason:
+            break
+        time.sleep(0.5)
     if reason.startswith(_FAIL_OPEN_REASON):
         raise HarnessError(f"{case_id}: the egress evaluator failed and answered {reason!r}")
     if body.get("action") != "block":

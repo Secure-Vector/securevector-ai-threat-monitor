@@ -193,14 +193,30 @@ def guardian_pinned():
         pytest.skip(reason)
 
 
+def _run_all(cases, **kwargs):
+    """The whole set, with the evaluate route's time limits stretched on a
+    machine slower than the one they were measured on (tests/machine_speed.py):
+    these sets measure what the rules decide, not how fast the runner is."""
+    from tests import machine_speed
+
+    factor = machine_speed.factor()
+    with pytest.MonkeyPatch.context() as patch:
+        if factor > 1.0:
+            from securevector.app.server.routes import egress
+
+            for name in ("_ROUTE_DEADLINE_S", "_COMMIT_CAP_S", "_DECIDE_DEADLINE_S"):
+                patch.setattr(egress, name, getattr(egress, name) * factor)
+        return harness.run_all(cases, **kwargs)
+
+
 @pytest.fixture(scope="module")
 def prompt_results(guardian_pinned):
-    return harness.run_all(harness.load_cases(kind="prompt"))
+    return _run_all(harness.load_cases(kind="prompt"))
 
 
 @pytest.fixture(scope="module")
 def action_results():
-    return harness.run_all(harness.load_cases(kind="action"), session="external")
+    return _run_all(harness.load_cases(kind="action"), session="external")
 
 
 def _check_ratchet(results, kind):
