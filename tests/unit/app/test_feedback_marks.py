@@ -274,7 +274,8 @@ def test_routes_set_read_and_clear(client, db):
         {"marks": {did: "wrong"}}
     assert client.get("/api/feedback/rules").json() == \
         {"rules": [{"rule_id": "sv_r1", "right": 0, "wrong": 1, "total": 1}]}
-    assert client.delete(f"/api/feedback/marks/detection/{did}").status_code == 200
+    deleted = client.delete(f"/api/feedback/marks/detection/{did}")
+    assert deleted.status_code == 200
     assert client.get("/api/feedback/rules").json() == {"rules": []}
 
 

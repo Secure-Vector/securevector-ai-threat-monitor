@@ -902,7 +902,7 @@ def test_digit_named_file_in_a_dot_folder_is_content_when_runnable_or_referenced
     def put(r, text):
         p = write(r / ".run" / "42", text)
         if how == "exec_bit":
-            os.chmod(p, 0o755)
+            os.chmod(p, 0o700)
 
     rows = _files_rows(db, tmp_path, root, lambda r: put(r, "echo a"), lambda r: put(r, "echo b"))
     assert len(rows) == 1

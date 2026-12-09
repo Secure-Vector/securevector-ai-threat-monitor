@@ -229,7 +229,6 @@ async def update_general_settings(request: GeneralSettingsUpdate, http_request: 
         # Block Mode is a setting the proxy reads per request. Changing it
         # never starts, stops or patches anything: starting the proxy stays
         # an explicit action by a person in the app.
-        proxy_action = None
 
         response = GeneralSettingsResponse(
             scan_llm_responses=settings.scan_llm_responses,
@@ -243,8 +242,6 @@ async def update_general_settings(request: GeneralSettingsUpdate, http_request: 
             config_file=str(config_path) if config_path else None,
             config_updated=config_updated,
         )
-        if proxy_action:
-            response.proxy_action = proxy_action
         return response
 
     except HTTPException:

@@ -244,7 +244,9 @@ class TestSSEEventParser:
         evs = p.feed(b"data: " + b"z" * 5000 + b"\n\n" + _openai_chunk("after"))
         assert p.too_large
         assert sum(len(e.raw) for e in evs) <= 1000
-        assert p.feed(_openai_chunk("more")) == [] and p.close() == []
+        after = p.feed(_openai_chunk("more"))
+        closed = p.close()
+        assert after == [] and closed == []
 
     def test_bounded_buffer_for_one_long_line(self):
         p = SSEEventParser()

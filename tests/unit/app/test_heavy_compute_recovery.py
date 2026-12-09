@@ -121,7 +121,8 @@ def test_the_entry_point_calls_freeze_support_first(monkeypatch):
     with pytest.raises(SystemExit):
         app_main.main()
     assert calls == ["freeze"]
-    src = open(app_main.__file__).read()
+    with open(app_main.__file__) as fh:
+        src = fh.read()
     guard = src[src.rindex('if __name__ == "__main__":'):]
     assert guard.index("freeze_support()") < guard.index("main()")
 
